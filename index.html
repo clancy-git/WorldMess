@@ -1,0 +1,1737 @@
+<!--
+  WorldMess v2.2
+  A real-time geopolitical risk dashboard for 136 countries.
+
+  Created by: Clancy O'Donnell
+  Contact:    clancy.odonnell@princeton.edu
+  Repository: https://github.com/clancyodonnell/worldmess
+
+  MIT License
+  Copyright (c) 2026 Clancy O'Donnell
+
+  Permission is hereby granted, free of charge, to any person obtaining a copy
+  of this software and associated documentation files (the "Software"), to deal
+  in the Software without restriction, including without limitation the rights
+  to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+  copies of the Software, and to permit persons to whom the Software is
+  furnished to do so, subject to the following conditions:
+
+  The above copyright notice and this permission notice shall be included in all
+  copies or substantial portions of the Software.
+
+  THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+  IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+  FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.
+
+  Data sources:
+    - US State Dept Travel Advisories  https://travel.state.gov
+    - Polymarket prediction markets     https://polymarket.com
+    - IMF World Economic Outlook        https://www.imf.org/en/Publications/WEO
+    - UN Comtrade trade data            https://comtradeplus.un.org
+    - Bailey-Strezhnev-Voeten UNGA      https://doi.org/10.1177/0022002715595700
+    - World Government Bonds            https://www.worldgovernmentbonds.com
+-->
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>WorldMess v2.2 — Global Risk & Alignment Dashboard</title>
+<meta name="author" content="Clancy O'Donnell">
+<meta name="version" content="2.2">
+<meta name="license" content="MIT">
+<meta name="description" content="WorldMess v2.2 — Real-time geopolitical risk dashboard. Travel advisories, prediction markets, economic data &amp; UN voting alignment for 136 countries. Created by Clancy O'Donnell.">
+<script src="https://cdnjs.cloudflare.com/ajax/libs/d3/7.8.5/d3.min.js">
+// ═══════════════════════════════════════════════════════════════════
+// TICKER RIBBON
+// ═══════════════════════════════════════════════════════════════════
+(function initTicker(){
+
+  // ── 1. Collect & sort Polymarket events by numeric volume ───────
+  function parseVol(v){ // "$155M" → 155e6, "$3M" → 3e6, "$850K" → 850e3
+    if(!v) return 0;
+    const n = parseFloat(v.replace(/[$,]/g,''));
+    if(v.includes('M')) return n*1e6;
+    if(v.includes('K')) return n*1e3;
+    return n;
+  }
+
+  const allEvents = [];
+  Object.entries(POLYMARKET_EVENTS).forEach(([iso3, evts])=>{
+    const country = COUNTRY_DATA[iso3];
+    const flag = country ? country.flag : '';
+    evts.forEach(ev=>{
+      allEvents.push({ ...ev, iso3, flag, volNum: parseVol(ev.vol) });
+    });
+  });
+  allEvents.sort((a,b)=>b.volNum - a.volNum);
+  const topPoly = allEvents.slice(0, 30);
+
+  // Colour for probability
+  function pctColor(p){
+    if(p>=70) return '#c07070';
+    if(p>=45) return '#c99070';
+    if(p>=25) return '#d4c67a';
+    return '#a8c5a0';
+  }
+
+  // ── 2. Build ticker items ───────────────────────────────────────
+  function buildTrack(newsItems){
+    const track = document.getElementById('ticker-track');
+    if(!track) return;
+    track.innerHTML = '';
+
+    // Interleave: poly[0], news[0], poly[1], news[1], ...
+    const maxLen = Math.max(topPoly.length, newsItems.length);
+    const items = [];
+    for(let i=0; i<maxLen; i++){
+      if(i < topPoly.length) items.push({ type:'poly', data: topPoly[i] });
+      if(i < newsItems.length) items.push({ type:'news', data: newsItems[i] });
+    }
+
+    // Build HTML twice for seamless loop
+    const makeItems = () => items.map(item => {
+      if(item.type === 'poly'){
+        const ev = item.data;
+        const col = pctColor(ev.pct);
+        return `<span class="tick-item">
+          <span class="tick-poly">
+            <span class="tick-poly-tag">MARKETS</span>
+            <span style="font-size:14px;line-height:1">${ev.flag}</span>
+            <span class="tick-poly-q">${ev.q}</span>
+            <span class="tick-poly-pct" style="color:${col}">${ev.pct}%</span>
+            <span class="tick-poly-vol">${ev.vol}</span>
+          </span>
+          <span class="tick-sep"></span>
+        </span>`;
+      } else {
+        const n = item.data;
+        return `<span class="tick-item">
+          <span class="tick-news">
+            <span class="tick-news-tag">BREAKING</span>
+            <span class="tick-news-headline">${n.title}</span>
+            <span class="tick-news-src">— ${n.source}</span>
+          </span>
+          <span class="tick-sep"></span>
+        </span>`;
+      }
+    }).join('');
+
+    const innerHTML = makeItems() + makeItems(); // doubled for infinite loop
+    track.innerHTML = innerHTML;
+
+    // Measure total width of first half and set animation duration proportionally
+    requestAnimationFrame(()=>{
+      const fullW = track.scrollWidth;
+      const halfW = fullW / 2;
+      const speed = 1120; // px/sec
+      const dur = Math.round(halfW / speed);
+      track.style.animationDuration = dur + 's';
+    });
+  }
+
+  // ── 3. Fetch BBC World RSS via allorigins proxy ─────────────────
+  const RSS_URL = 'https://feeds.bbci.co.uk/news/world/rss.xml';
+  const PROXY   = 'https://api.allorigins.win/get?url=' + encodeURIComponent(RSS_URL);
+
+  function fetchNews(){
+    fetch(PROXY)
+      .then(r => r.json())
+      .then(data => {
+        const parser = new DOMParser();
+        const xml = parser.parseFromString(data.contents, 'text/xml');
+        const items = Array.from(xml.querySelectorAll('item')).slice(0, 25);
+        const news = items.map(el => ({
+          title: el.querySelector('title')?.textContent?.trim() || '',
+          link:  el.querySelector('link')?.textContent?.trim() || '',
+          source: 'BBC World'
+        })).filter(n => n.title);
+        buildTrack(news);
+      })
+      .catch(err => {
+        // Fallback to curated headlines if RSS fails
+        console.warn('BBC RSS fetch failed, using fallback headlines', err);
+        buildTrack(FALLBACK_NEWS);
+      });
+  }
+
+  // ── 4. Fallback hardcoded headlines ────────────────────────────
+  const FALLBACK_NEWS = [
+    { title:"Ukraine front lines stabilise as winter offensive stalls", source:"WorldMess" },
+    { title:"US-China trade talks resume in Geneva amid tariff standoff", source:"WorldMess" },
+    { title:"IAEA inspectors denied access to Iranian enrichment sites", source:"WorldMess" },
+    { title:"Saudi Arabia announces $1tn Vision 2030 infrastructure wave", source:"WorldMess" },
+    { title:"North Korea conducts short-range ballistic missile test", source:"WorldMess" },
+    { title:"EU emergency summit on AI export controls to China", source:"WorldMess" },
+    { title:"Venezuela opposition leader placed under house arrest", source:"WorldMess" },
+    { title:"Taiwan Strait: PLA naval exercises extend for fifth day", source:"WorldMess" },
+    { title:"IMF downgrades global growth forecast to 2.6% for 2026", source:"WorldMess" },
+    { title:"Gaza reconstruction conference opens in Brussels", source:"WorldMess" },
+    { title:"India successfully tests hypersonic cruise missile", source:"WorldMess" },
+    { title:"Niger junta expels last French military advisors", source:"WorldMess" },
+    { title:"Pacific Islands Forum communiqué warns of Chinese militarisation", source:"WorldMess" },
+    { title:"US Fed signals two rate cuts possible in second half of 2026", source:"WorldMess" },
+    { title:"Sudan conflict: UN warns of world's worst humanitarian crisis", source:"WorldMess" },
+  ];
+
+  // kick off
+  fetchNews();
+  // refresh news every 15 minutes
+  setInterval(fetchNews, 15 * 60 * 1000);
+
+})();
+
+</script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/topojson/3.0.2/topojson.min.js">
+// ═══════════════════════════════════════════════════════════════════
+// TICKER RIBBON
+// ═══════════════════════════════════════════════════════════════════
+(function initTicker(){
+
+  // ── 1. Collect & sort Polymarket events by numeric volume ───────
+  function parseVol(v){ // "$155M" → 155e6, "$3M" → 3e6, "$850K" → 850e3
+    if(!v) return 0;
+    const n = parseFloat(v.replace(/[$,]/g,''));
+    if(v.includes('M')) return n*1e6;
+    if(v.includes('K')) return n*1e3;
+    return n;
+  }
+
+  const allEvents = [];
+  Object.entries(POLYMARKET_EVENTS).forEach(([iso3, evts])=>{
+    const country = COUNTRY_DATA[iso3];
+    const flag = country ? country.flag : '';
+    evts.forEach(ev=>{
+      allEvents.push({ ...ev, iso3, flag, volNum: parseVol(ev.vol) });
+    });
+  });
+  allEvents.sort((a,b)=>b.volNum - a.volNum);
+  const topPoly = allEvents.slice(0, 30);
+
+  // Colour for probability
+  function pctColor(p){
+    if(p>=70) return '#c07070';
+    if(p>=45) return '#c99070';
+    if(p>=25) return '#d4c67a';
+    return '#a8c5a0';
+  }
+
+  // ── 2. Build ticker items ───────────────────────────────────────
+  function buildTrack(newsItems){
+    const track = document.getElementById('ticker-track');
+    if(!track) return;
+    track.innerHTML = '';
+
+    // Interleave: poly[0], news[0], poly[1], news[1], ...
+    const maxLen = Math.max(topPoly.length, newsItems.length);
+    const items = [];
+    for(let i=0; i<maxLen; i++){
+      if(i < topPoly.length) items.push({ type:'poly', data: topPoly[i] });
+      if(i < newsItems.length) items.push({ type:'news', data: newsItems[i] });
+    }
+
+    // Build HTML twice for seamless loop
+    const makeItems = () => items.map(item => {
+      if(item.type === 'poly'){
+        const ev = item.data;
+        const col = pctColor(ev.pct);
+        return `<span class="tick-item">
+          <span class="tick-poly">
+            <span class="tick-poly-tag">MARKETS</span>
+            <span style="font-size:14px;line-height:1">${ev.flag}</span>
+            <span class="tick-poly-q">${ev.q}</span>
+            <span class="tick-poly-pct" style="color:${col}">${ev.pct}%</span>
+            <span class="tick-poly-vol">${ev.vol}</span>
+          </span>
+          <span class="tick-sep"></span>
+        </span>`;
+      } else {
+        const n = item.data;
+        return `<span class="tick-item">
+          <span class="tick-news">
+            <span class="tick-news-tag">BREAKING</span>
+            <span class="tick-news-headline">${n.title}</span>
+            <span class="tick-news-src">— ${n.source}</span>
+          </span>
+          <span class="tick-sep"></span>
+        </span>`;
+      }
+    }).join('');
+
+    const innerHTML = makeItems() + makeItems(); // doubled for infinite loop
+    track.innerHTML = innerHTML;
+
+    // Measure total width of first half and set animation duration proportionally
+    requestAnimationFrame(()=>{
+      const fullW = track.scrollWidth;
+      const halfW = fullW / 2;
+      const speed = 1120; // px/sec
+      const dur = Math.round(halfW / speed);
+      track.style.animationDuration = dur + 's';
+    });
+  }
+
+  // ── 3. Fetch BBC World RSS via allorigins proxy ─────────────────
+  const RSS_URL = 'https://feeds.bbci.co.uk/news/world/rss.xml';
+  const PROXY   = 'https://api.allorigins.win/get?url=' + encodeURIComponent(RSS_URL);
+
+  function fetchNews(){
+    fetch(PROXY)
+      .then(r => r.json())
+      .then(data => {
+        const parser = new DOMParser();
+        const xml = parser.parseFromString(data.contents, 'text/xml');
+        const items = Array.from(xml.querySelectorAll('item')).slice(0, 25);
+        const news = items.map(el => ({
+          title: el.querySelector('title')?.textContent?.trim() || '',
+          link:  el.querySelector('link')?.textContent?.trim() || '',
+          source: 'BBC World'
+        })).filter(n => n.title);
+        buildTrack(news);
+      })
+      .catch(err => {
+        // Fallback to curated headlines if RSS fails
+        console.warn('BBC RSS fetch failed, using fallback headlines', err);
+        buildTrack(FALLBACK_NEWS);
+      });
+  }
+
+  // ── 4. Fallback hardcoded headlines ────────────────────────────
+  const FALLBACK_NEWS = [
+    { title:"Ukraine front lines stabilise as winter offensive stalls", source:"WorldMess" },
+    { title:"US-China trade talks resume in Geneva amid tariff standoff", source:"WorldMess" },
+    { title:"IAEA inspectors denied access to Iranian enrichment sites", source:"WorldMess" },
+    { title:"Saudi Arabia announces $1tn Vision 2030 infrastructure wave", source:"WorldMess" },
+    { title:"North Korea conducts short-range ballistic missile test", source:"WorldMess" },
+    { title:"EU emergency summit on AI export controls to China", source:"WorldMess" },
+    { title:"Venezuela opposition leader placed under house arrest", source:"WorldMess" },
+    { title:"Taiwan Strait: PLA naval exercises extend for fifth day", source:"WorldMess" },
+    { title:"IMF downgrades global growth forecast to 2.6% for 2026", source:"WorldMess" },
+    { title:"Gaza reconstruction conference opens in Brussels", source:"WorldMess" },
+    { title:"India successfully tests hypersonic cruise missile", source:"WorldMess" },
+    { title:"Niger junta expels last French military advisors", source:"WorldMess" },
+    { title:"Pacific Islands Forum communiqué warns of Chinese militarisation", source:"WorldMess" },
+    { title:"US Fed signals two rate cuts possible in second half of 2026", source:"WorldMess" },
+    { title:"Sudan conflict: UN warns of world's worst humanitarian crisis", source:"WorldMess" },
+  ];
+
+  // kick off
+  fetchNews();
+  // refresh news every 15 minutes
+  setInterval(fetchNews, 15 * 60 * 1000);
+
+})();
+
+</script>
+<link href="https://fonts.googleapis.com/css2?family=EB+Garamond:ital,wght@0,400;0,500;0,600;0,700;1,400;1,500;1,700&display=swap" rel="stylesheet">
+<style>
+  *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+  :root {
+    --bg: #242422; --surface: #2e2c2a; --border: #3e3c38;
+    --text: #d8d4cc; --text-muted: #807a72; --text-dim: #5a5550;
+    --accent: #8fa3c8; --mono: 'EB Garamond', 'Times New Roman', Georgia, serif;
+    --sans: 'EB Garamond', 'Times New Roman', Georgia, serif; --display: 'EB Garamond', 'Times New Roman', Georgia, serif;
+  }
+  html, body { height: 100%; background: var(--bg); color: var(--text); font-family: var(--sans); overflow: hidden; }
+
+  /* HEADER */
+  #header {
+    position: fixed; top: 0; left: 0; right: 0; z-index: 200;
+    height: 44px; background: rgba(30,28,26,0.97); backdrop-filter: blur(12px);
+    border-bottom: 1px solid #3e3c38; display: flex; align-items: center;
+    justify-content: space-between; padding: 0 20px;
+  }
+  .h-brand { display: flex; align-items: center; gap: 10px; }
+  .h-brand-name { font-family: var(--display); font-size: 22px; letter-spacing: 4px; color: var(--text); font-style: normal; font-weight: bold; text-shadow: none; }
+  .h-brand-sep { color: var(--border); font-size: 18px; }
+  .h-brand-sub { font-family: var(--mono); font-size: 9px; color: var(--text-muted); letter-spacing: 1px; text-transform: uppercase; }
+  .h-right { display: flex; align-items: center; gap: 16px; font-family: var(--mono); font-size: 10px; color: var(--text-muted); }
+  .live-dot { display: inline-block; width: 6px; height: 6px; background: #7aab7a; border-radius: 50%; animation: blink 2s infinite; margin-right: 5px; }
+  @keyframes blink { 0%,100%{opacity:1;box-shadow:0 0 0 0 rgba(122,171,122,.4)} 50%{opacity:.5;box-shadow:0 0 0 4px rgba(122,171,122,0)} }
+
+  /* MAP */
+  #map-wrap { position: fixed; inset: 76px 0 0 0; background: #1a1a18; overflow: hidden; cursor: grab; }
+  #map-wrap:active { cursor: grabbing; }
+  #map-svg { width: 100%; height: 100%; display: block; }
+  .country { stroke: rgba(255,255,255,0.15); stroke-width: 0.4px; cursor: pointer; transition: stroke 0.15s, stroke-width 0.15s, filter 0.15s; }
+  .country:hover { stroke: rgba(255,255,255,0.7); stroke-width: 1.2px; filter: brightness(1.2); }
+  .country.no-data { fill: #3a3836; cursor: default; stroke: rgba(255,255,255,0.08); stroke-width: 0.3px; }
+  .country.no-data:hover { stroke: rgba(255,255,255,0.25); stroke-width: 0.7px; filter: brightness(1.1); }
+  .graticule { fill: none; stroke: rgba(70,66,58,0.4); stroke-width: 0.3px; }
+  .sphere { fill: #1e1e1c; }
+
+  /* LEGEND */
+  #legend {
+    position: fixed; bottom: 28px; left: 24px; z-index: 100;
+    background: rgba(30,28,26,0.94); border: 1px solid #3e3c38; border-radius: 6px; padding: 12px 14px;
+    box-shadow: 0 2px 12px rgba(0,0,0,0.5);
+  }
+  #legend-title { font-family: var(--mono); font-size: 9px; letter-spacing: 1.5px; color: var(--text-muted); text-transform: uppercase; margin-bottom: 8px; }
+  #legend-gradient { width: 160px; height: 8px; border-radius: 4px; background: linear-gradient(to right, #c07070, #c99070, #d4c67a, #a8c5a0); margin-bottom: 6px; }
+  .legend-labels { display: flex; justify-content: space-between; font-family: var(--mono); font-size: 8px; color: var(--text-muted); }
+  #legend-items { margin-top: 10px; display: flex; flex-direction: column; gap: 4px; }
+  .legend-row { display: flex; align-items: center; gap: 7px; font-family: var(--mono); font-size: 9px; color: var(--text); }
+  .legend-swatch { width: 10px; height: 10px; border-radius: 2px; flex-shrink: 0; }
+
+  /* CONTROLS */
+  #controls { position: fixed; bottom: 28px; right: 24px; z-index: 100; display: flex; flex-direction: column; gap: 6px; }
+  .ctrl-btn { width: 32px; height: 32px; background: rgba(30,28,26,0.92); border: 1px solid #3e3c38; border-radius: 4px; color: var(--text-muted); font-size: 16px; font-weight: bold; display: flex; align-items: center; justify-content: center; cursor: pointer; transition: border-color .2s, color .2s; user-select: none; box-shadow: 0 1px 6px rgba(0,0,0,0.4); }
+  .ctrl-btn:hover { border-color: var(--accent); color: var(--accent); background: #3e3c38; }
+
+  /* TOOLTIP */
+  #tooltip { position: fixed; z-index: 300; pointer-events: none; background: rgba(26,24,22,0.97); border: 1px solid #3e3c38; border-radius: 4px; padding: 8px 12px; font-family: var(--mono); font-size: 10px; color: var(--text); display: none; white-space: nowrap; box-shadow: 0 3px 12px rgba(0,0,0,0.6); }
+  #tooltip .t-name { font-family: var(--display); font-size: 15px; letter-spacing: 0.5px; color: var(--text); font-weight: bold; margin-bottom: 2px; }
+  #tooltip .t-gov { font-size: 9px; color: var(--text-muted); margin-bottom: 2px; }
+  #tooltip .t-level { font-size: 9px; letter-spacing: 1px; }
+
+  /* DETAIL PANEL */
+  #panel {
+    position: fixed; top: 76px; right: 0; width: 380px; height: calc(100vh - 76px);
+    background: #242422; border-left: 1px solid #3e3c38; z-index: 150;
+    display: flex; flex-direction: column; transform: translateX(100%);
+    transition: transform 0.3s cubic-bezier(.4,0,.2,1); overflow: hidden;
+    box-shadow: -4px 0 20px rgba(0,0,0,0.6);
+  }
+  #panel.open { transform: translateX(0); }
+  #panel-header { padding: 20px 20px 14px; border-bottom: 1px solid #3e3c38; position: relative; flex-shrink: 0; background: #2e2c2a; }
+  #panel-flag { font-size: 34px; line-height: 1; margin-bottom: 5px; }
+  #panel-name { font-family: var(--display); font-size: 26px; letter-spacing: 3px; color: var(--text); margin-bottom: 1px; }
+  #panel-region { font-family: var(--mono); font-size: 9px; color: var(--text-muted); letter-spacing: 2px; text-transform: uppercase; margin-bottom: 6px; }
+  #panel-gov { font-family: var(--mono); font-size: 10px; color: var(--text); margin-bottom: 8px; padding: 6px 8px; background: rgba(255,255,255,0.05); border-left: 2px solid var(--accent); border-radius: 0 3px 3px 0; }
+  #panel-gov .gov-title { font-size: 8px; letter-spacing: 1px; color: var(--text-muted); text-transform: uppercase; margin-bottom: 2px; }
+  #panel-gov .gov-name { font-size: 12px; color: var(--text); font-weight: bold; }
+  #panel-gov .gov-role { font-size: 9px; color: var(--accent); }
+  #panel-risk-bar-wrap { margin-top: 8px; }
+  .prb-label { font-family: var(--mono); font-size: 9px; color: var(--text-muted); letter-spacing: 1.5px; text-transform: uppercase; margin-bottom: 5px; display: flex; justify-content: space-between; }
+  .prb-track { height: 6px; background: #3e3c38; border-radius: 3px; overflow: hidden; }
+  .prb-fill { height: 100%; border-radius: 3px; transition: width 0.6s ease; }
+  #panel-advisory { display: inline-block; margin-top: 8px; padding: 3px 8px; border-radius: 3px; font-family: var(--mono); font-size: 9px; letter-spacing: 1px; font-weight: 700; text-transform: uppercase; border: 1px solid; }
+  #panel-close { position: absolute; top: 14px; right: 14px; width: 28px; height: 28px; border: 1px solid #3e3c38; border-radius: 4px; background: rgba(255,255,255,0.05); color: var(--text-muted); font-size: 14px; cursor: pointer; display: flex; align-items: center; justify-content: center; transition: border-color .2s, color .2s; }
+  #panel-close:hover { border-color: var(--accent); color: var(--accent); background: #3e3c38; }
+  #panel-body { flex: 1; overflow-y: auto; padding: 14px 18px; background: #242422; }
+  #panel-body::-webkit-scrollbar { width: 3px; }
+  #panel-body::-webkit-scrollbar-track { background: #1e1c1a; }
+  #panel-body::-webkit-scrollbar-thumb { background: #4a4844; border-radius: 2px; }
+
+  .section-label { font-family: var(--mono); font-size: 9px; letter-spacing: 1.5px; color: var(--text-muted); text-transform: uppercase; margin-bottom: 10px; padding-bottom: 6px; border-bottom: 1px solid #3e3c38; display: flex; justify-content: space-between; align-items: center; }
+  .poly-badge { font-size: 8px; padding: 2px 5px; background: rgba(143,163,200,0.12); border: 1px solid rgba(143,163,200,0.3); border-radius: 2px; color: var(--accent); letter-spacing: 1px; }
+
+  /* Data grid */
+  .data-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 7px; margin-bottom: 14px; }
+  .data-grid-3 { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 7px; margin-bottom: 14px; }
+  .data-cell { background: rgba(255,255,255,0.04); border: 1px solid #3e3c38; border-radius: 4px; padding: 9px 10px; }
+  .dc-label { font-family: var(--mono); font-size: 8px; color: var(--text-muted); letter-spacing: 1.5px; text-transform: uppercase; margin-bottom: 3px; }
+  .dc-value { font-family: var(--display); font-size: 17px; color: var(--text); line-height: 1; }
+  .dc-change { font-family: var(--mono); font-size: 9px; margin-top: 2px; }
+  .up { color: #b05858; } .down { color: #5a8f5a; } .neutral { color: var(--text-muted); }
+
+  /* Trading Partners */
+  .tp-list { margin-bottom: 14px; display: flex; flex-direction: column; gap: 6px; }
+  .tp-row { display: flex; align-items: center; gap: 10px; }
+  .tp-rank { font-family: var(--display); font-size: 18px; color: var(--accent); opacity: 0.5; width: 16px; flex-shrink: 0; text-align: center; line-height: 1; }
+  .tp-bar-wrap { flex: 1; }
+  .tp-name { font-family: var(--mono); font-size: 10px; color: var(--text); margin-bottom: 3px; letter-spacing: 0.5px; }
+  .tp-bar { height: 3px; background: #3e3c38; border-radius: 2px; overflow: hidden; }
+  .tp-fill { height: 100%; background: var(--accent); border-radius: 2px; }
+
+  /* Geopolitical Alignment (IPD) */
+  .ipd-self { display: flex; align-items: center; gap: 10px; margin-bottom: 10px; padding: 8px 10px; background: rgba(143,163,200,0.06); border: 1px solid rgba(143,163,200,0.18); border-radius: 4px; }
+  .ipd-self-label { font-family: var(--mono); font-size: 8px; color: var(--text-muted); letter-spacing: 1.5px; text-transform: uppercase; }
+  .ipd-self-val { font-family: var(--display); font-size: 22px; color: var(--accent); line-height: 1; }
+  .ipd-self-desc { font-family: var(--mono); font-size: 9px; color: var(--text-dim); margin-top: 1px; }
+  .ipd-axis { position: relative; height: 14px; margin-bottom: 12px; }
+  .ipd-axis-track { position: absolute; top: 50%; left: 0; right: 0; height: 2px; background: linear-gradient(to right, #c07070 0%, #c99070 25%, #b8b4ae 50%, #9aacc0 75%, #a8c5a0 100%); transform: translateY(-50%); border-radius: 1px; }
+  .ipd-axis-marker { position: absolute; top: 50%; width: 8px; height: 8px; border-radius: 50%; border: 2px solid #242422; transform: translate(-50%, -50%); z-index: 2; transition: left 0.6s ease; box-shadow: 0 1px 4px rgba(0,0,0,0.6); }
+  .ipd-axis-labels { display: flex; justify-content: space-between; font-family: var(--mono); font-size: 7px; color: var(--text-muted); letter-spacing: 1px; margin-top: -2px; }
+  .ipd-list { display: flex; flex-direction: column; gap: 6px; margin-bottom: 14px; }
+  .ipd-row { display: flex; align-items: center; gap: 8px; padding: 7px 9px; background: rgba(255,255,255,0.03); border: 1px solid #3e3c38; border-radius: 4px; transition: border-color .2s; }
+  .ipd-row:hover { border-color: var(--accent); background: rgba(255,255,255,0.06); }
+  .ipd-flag { font-size: 16px; line-height: 1; flex-shrink: 0; }
+  .ipd-country { flex: 1; }
+  .ipd-country-name { font-family: var(--mono); font-size: 10px; color: var(--text); }
+  .ipd-country-region { font-family: var(--mono); font-size: 8px; color: var(--text-muted); margin-top: 1px; }
+  .ipd-dist { font-family: var(--display); font-size: 16px; color: #5a8f5a; line-height: 1; text-align: right; flex-shrink: 0; }
+  .ipd-dist-label { font-family: var(--mono); font-size: 7px; color: var(--text-muted); text-align: right; letter-spacing: 1px; }
+
+  /* Polymarket cards */
+  .pm-card { background: rgba(255,255,255,0.03); border: 1px solid #3e3c38; border-radius: 5px; padding: 11px; margin-bottom: 7px; transition: border-color .2s; }
+  .pm-card:hover { border-color: var(--accent); background: rgba(255,255,255,0.06); }
+  .pm-question { font-size: 11.5px; color: var(--text); line-height: 1.4; margin-bottom: 9px; font-weight: 500; }
+  .pm-bottom { display: flex; align-items: center; justify-content: space-between; }
+  .pm-odds-bar { flex: 1; height: 4px; background: #3e3c38; border-radius: 2px; overflow: hidden; margin-right: 10px; }
+  .pm-odds-fill { height: 100%; border-radius: 2px; }
+  .pm-pct { font-family: var(--mono); font-size: 14px; font-weight: 700; min-width: 40px; text-align: right; }
+  .pm-vol { font-family: var(--mono); font-size: 8px; color: var(--text-muted); letter-spacing: 1px; margin-top: 5px; }
+  .pm-link { font-family: var(--mono); font-size: 8px; color: var(--accent); text-decoration: none; letter-spacing: 0.5px; opacity: 0.75; transition: opacity .2s; }
+  .pm-link:hover { opacity: 1; }
+  .no-events { font-family: var(--mono); font-size: 10px; color: var(--text-muted); text-align: center; padding: 20px; letter-spacing: 0.5px; font-style: italic; }
+
+  #hint { position: fixed; bottom: 28px; left: 50%; transform: translateX(-50%); font-family: var(--mono); font-size: 9px; letter-spacing: 1px; color: var(--text-dim); text-transform: uppercase; pointer-events: none; z-index: 50; transition: opacity 3s; }
+
+  /* DATA SOURCES TILE */
+  #sources-tile {
+    position: fixed; bottom: 28px; left: 50%; transform: translateX(-50%);
+    z-index: 100; max-width: 480px; min-width: 220px;
+    background: rgba(26,24,22,0.96); border: 1px solid #3e3c38;
+    border-radius: 8px; box-shadow: 0 3px 16px rgba(0,0,0,0.5);
+    overflow: hidden; transition: max-height 0.4s cubic-bezier(.4,0,.2,1);
+    max-height: 36px;
+  }
+  #sources-tile.open { max-height: 480px; bottom: 28px; }
+  #sources-toggle {
+    padding: 9px 16px; font-family: var(--mono); font-size: 10px;
+    color: var(--text-muted); letter-spacing: 0.5px; cursor: pointer;
+    display: flex; align-items: center; gap: 7px; white-space: nowrap;
+    user-select: none; transition: color .2s;
+  }
+  #sources-toggle:hover { color: var(--accent); }
+  #sources-arrow { font-size: 9px; transition: transform 0.3s; display: inline-block; }
+  #sources-tile.open #sources-arrow { transform: rotate(90deg); }
+  #sources-body {
+    padding: 0 14px 12px; overflow-y: auto; max-height: 440px;
+    border-top: 1px solid #3e3c38;
+  }
+  #sources-body::-webkit-scrollbar { width: 3px; }
+  #sources-body::-webkit-scrollbar-thumb { background: #4a4844; border-radius: 2px; }
+  .src-item { padding: 10px 0; border-bottom: 1px solid #3a3836; }
+  .src-item:last-child { border-bottom: none; }
+  .src-name { font-family: var(--mono); font-size: 9px; font-weight: bold;
+    color: var(--text); letter-spacing: 0.3px; margin-bottom: 4px; text-transform: uppercase; }
+  .src-desc { font-family: var(--sans); font-size: 11.5px; color: var(--text-muted);
+    line-height: 1.5; margin-bottom: 5px; }
+  .src-desc strong { color: var(--text); font-weight: bold; }
+  .src-link { font-family: var(--mono); font-size: 9px; color: var(--accent);
+    text-decoration: none; letter-spacing: 0.3px; opacity: 0.8; transition: opacity .2s; }
+  .src-link:hover { opacity: 1; text-decoration: underline; }
+
+  /* ─── TICKER RIBBON ─────────────────────────────────────────── */
+  #ticker-bar {
+    position: fixed; top: 44px; left: 0; right: 0; height: 32px;
+    background: #141412; border-bottom: 1px solid #3e3c38;
+    z-index: 250; display: flex; align-items: stretch; overflow: hidden;
+  }
+  #ticker-label {
+    flex-shrink: 0; width: 86px; background: #2e2c2a;
+    border-right: 1px solid #3e3c38;
+    display: flex; flex-direction: row; align-items: center; justify-content: center;
+    padding: 0 10px; gap: 6px;
+  }
+  #ticker-label .tl-top {
+    font-family: var(--display); font-size: 11px; font-weight: 700;
+    font-style: italic; color: var(--text); letter-spacing: 1px; line-height: 1;
+  }
+  #ticker-label .tl-bot { display: none; }
+  #ticker-live-dot {
+    width: 5px; height: 5px; background: #8fa3c8; border-radius: 50%;
+    animation: blink 2s infinite; flex-shrink: 0;
+  }
+  #ticker-viewport {
+    flex: 1; overflow: hidden; position: relative; cursor: default;
+  }
+  #ticker-track {
+    display: flex; align-items: center; gap: 0;
+    white-space: nowrap; will-change: transform;
+    animation: ticker-scroll 5s linear infinite;
+    height: 100%;
+  }
+  #ticker-track:hover { animation-play-state: paused; }
+  @keyframes ticker-scroll {
+    from { transform: translateX(0); }
+    to   { transform: translateX(-50%); }
+  }
+  .tick-item {
+    display: inline-flex; align-items: center; gap: 0;
+    height: 32px; padding: 0 0; flex-shrink: 0;
+  }
+  .tick-sep {
+    display: inline-block; width: 1px; height: 18px;
+    background: #3e3c38; margin: 0 18px; flex-shrink: 0; vertical-align: middle;
+  }
+  /* Polymarket item */
+  .tick-poly {
+    display: inline-flex; align-items: center; gap: 8px; padding: 0 6px;
+  }
+  .tick-poly-tag {
+    font-family: var(--mono); font-size: 8px; letter-spacing: 0.5px;
+    padding: 2px 5px; border-radius: 2px; flex-shrink: 0;
+    background: rgba(143,163,200,0.12); color: var(--accent);
+    border: 1px solid rgba(143,163,200,0.25);
+  }
+  .tick-poly-q {
+    font-family: var(--display); font-size: 12.5px; color: var(--text);
+    font-style: italic; max-width: 400px; overflow: hidden;
+    white-space: nowrap; text-overflow: ellipsis;
+  }
+  .tick-poly-pct {
+    font-family: var(--mono); font-size: 11px; font-weight: 700;
+    flex-shrink: 0;
+  }
+  .tick-poly-vol {
+    font-family: var(--mono); font-size: 9px; color: var(--text-muted);
+    flex-shrink: 0;
+  }
+  /* Breaking news item */
+  .tick-news {
+    display: inline-flex; align-items: center; gap: 8px; padding: 0 6px;
+  }
+  .tick-news-tag {
+    font-family: var(--mono); font-size: 8px; letter-spacing: 0.5px;
+    padding: 2px 6px; border-radius: 2px; flex-shrink: 0;
+    background: rgba(192,112,112,0.14); color: #c07070;
+    border: 1px solid rgba(192,112,112,0.3);
+    animation: news-pulse 3s ease-in-out infinite;
+  }
+  @keyframes news-pulse {
+    0%,100% { opacity: 1; }
+    50%      { opacity: 0.6; }
+  }
+  .tick-news-headline {
+    font-family: var(--display); font-size: 12.5px; color: #d0c8bc;
+    max-width: 500px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  }
+  .tick-news-src {
+    font-family: var(--mono); font-size: 8px; color: var(--text-dim); flex-shrink: 0;
+  }
+
+  /* ─── WATCH BUTTON & WATCHLIST ─────────────────────────────────── */
+  #panel-watch-btn {
+    display: inline-flex; align-items: center; gap: 5px;
+    margin-top: 8px; padding: 4px 10px; border-radius: 4px; cursor: pointer;
+    font-family: var(--mono); font-size: 9px; letter-spacing: 0.5px;
+    border: 1px solid #3e3c38; background: rgba(255,255,255,0.04);
+    color: var(--text-muted); transition: all .2s; user-select: none;
+  }
+  #panel-watch-btn:hover { border-color: var(--accent); color: var(--accent); }
+  #panel-watch-btn.watching { border-color: #d4c67a; color: #d4c67a; background: rgba(212,198,122,0.1); }
+  #panel-watch-btn .wbtn-star { font-size: 12px; line-height: 1; }
+
+  #watchlist-counter {
+    position: fixed; top: 88px; right: 0; z-index: 160;
+    background: rgba(26,24,22,0.96); border: 1px solid #3e3c38;
+    border-right: none; border-radius: 6px 0 0 6px;
+    padding: 7px 10px 7px 12px; cursor: pointer;
+    font-family: var(--mono); font-size: 9px; color: var(--text-muted);
+    transition: all .2s; display: none; flex-direction: column; align-items: flex-start; gap: 2px;
+  }
+  #watchlist-counter:hover { color: var(--text); border-color: var(--accent); }
+  #watchlist-counter .wc-label { letter-spacing: 0.5px; text-transform: uppercase; font-size: 8px; }
+  #watchlist-counter .wc-items { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 4px; max-width: 180px; }
+  .wc-flag-chip {
+    font-size: 13px; line-height: 1; cursor: pointer; transition: transform .15s;
+    title: attr(data-name);
+  }
+  .wc-flag-chip:hover { transform: scale(1.2); }
+
+  /* ─── RISK DELTA BADGE ──────────────────────────────────────────── */
+  .risk-delta-badge {
+    display: inline-flex; align-items: center; gap: 3px;
+    margin-left: 8px; padding: 1px 6px; border-radius: 10px;
+    font-family: var(--mono); font-size: 9px; font-weight: 700;
+    vertical-align: middle; border: 1px solid;
+  }
+  .risk-delta-up   { background: rgba(192,112,112,0.15); color: #c07070; border-color: rgba(192,112,112,0.4); }
+  .risk-delta-down { background: rgba(168,197,160,0.15); color: #a8c5a0; border-color: rgba(168,197,160,0.4); }
+  .risk-delta-note {
+    font-family: var(--mono); font-size: 9px; color: var(--text-muted);
+    font-style: italic; margin-top: 3px; display: block;
+  }
+
+  /* ─── INLINE SOURCE SUPERSCRIPT ────────────────────────────────── */
+  .src-sup {
+    font-family: var(--mono); font-size: 7.5px; color: var(--accent);
+    text-decoration: none; opacity: 0.7; vertical-align: super;
+    margin-left: 1px; transition: opacity .2s; letter-spacing: 0;
+  }
+  .src-sup:hover { opacity: 1; text-decoration: underline; }
+
+  /* ─── PANEL NAME ROW with watch btn inline ──────────────────────── */
+  #panel-name-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+
+  .h-brand-version {
+    font-size: 10px; font-weight: 400; font-style: normal;
+    color: var(--text-muted); letter-spacing: 1px;
+    vertical-align: middle; opacity: 0.7;
+  }
+
+  /* ─── ATTRIBUTION FOOTER ────────────────────────────────────────── */
+  #attr-footer {
+    position: fixed; bottom: 0; left: 0; right: 0; height: 22px;
+    background: rgba(18,16,14,0.97); border-top: 1px solid #3e3c38;
+    z-index: 200; display: flex; align-items: center;
+    justify-content: space-between; padding: 0 16px;
+    font-family: var(--mono); font-size: 9px; color: var(--text-dim);
+    letter-spacing: 0.3px;
+  }
+  #attr-footer a {
+    color: var(--text-muted); text-decoration: none; transition: color .2s;
+  }
+  #attr-footer a:hover { color: var(--accent); }
+  .attr-mit {
+    padding: 1px 6px; border-radius: 3px;
+    background: rgba(143,163,200,0.1); border: 1px solid rgba(143,163,200,0.25);
+    color: var(--accent); font-size: 8px; letter-spacing: 0.5px;
+  }
+</style>
+</head>
+<body>
+
+<div id="header">
+  <div class="h-brand">
+    <div class="h-brand-name">WorldMess <span class="h-brand-version">v2.2</span></div>
+    <span class="h-brand-sep">|</span>
+    <div class="h-brand-sub">Travel Risk · Markets · Economics · Geopolitical Alignment</div>
+  </div>
+  <div class="h-right">
+    <span><span class="live-dot"></span>POLYMARKET LIVE</span>
+    <span id="ts"></span>
+  </div>
+</div>
+
+<div id="map-wrap"><svg id="map-svg"></svg></div>
+
+<div id="legend">
+  <div id="legend-title">US State Dept Travel Advisory</div>
+  <div id="legend-gradient"></div>
+  <div class="legend-labels"><span>HIGH</span><span>LOW</span></div>
+  <div id="legend-items">
+    <div class="legend-row"><div class="legend-swatch" style="background:#c07070"></div> Level 4 — Do Not Travel</div>
+    <div class="legend-row"><div class="legend-swatch" style="background:#c99070"></div> Level 3 — Reconsider</div>
+    <div class="legend-row"><div class="legend-swatch" style="background:#d4c67a"></div> Level 2 — Exercise Caution</div>
+    <div class="legend-row"><div class="legend-swatch" style="background:#a8c5a0"></div> Level 1 — Normal</div>
+    <div class="legend-row"><div class="legend-swatch" style="background:#b8b4ae"></div> No Data Available</div>
+  </div>
+</div>
+
+<div id="controls">
+  <div class="ctrl-btn" id="zoom-in">+</div>
+  <div class="ctrl-btn" id="zoom-out">−</div>
+  <div class="ctrl-btn" id="zoom-reset" title="Reset">⌂</div>
+</div>
+
+<div id="tooltip">
+  <div class="t-name" id="tt-name"></div>
+  <div class="t-gov" id="tt-gov"></div>
+  <div class="t-level" id="tt-level"></div>
+</div>
+
+<div id="panel">
+  <div id="panel-header">
+    <button id="panel-close">✕</button>
+    <div id="panel-flag"></div>
+    <div id="panel-name"></div>
+    <div id="panel-region"></div>
+    <div id="panel-gov">
+      <div class="gov-title">Head of Government</div>
+      <div class="gov-name" id="gov-name-el"></div>
+      <div class="gov-role" id="gov-role-el"></div>
+    </div>
+    <div id="panel-risk-bar-wrap">
+      <div class="prb-label"><span>TRAVEL RISK SCORE</span><span id="panel-risk-pct"></span></div>
+      <div class="prb-track"><div class="prb-fill" id="panel-risk-fill"></div></div>
+    </div>
+    <div id="panel-advisory"></div>
+    <button id="panel-watch-btn" onclick="toggleWatch(currentIso3)"><span class="wbtn-star">☆</span> <span id="wbtn-text">Watch country</span></button>
+  </div>
+  <div id="panel-body"></div>
+</div>
+
+
+
+<div id="watchlist-counter" onclick="toggleWatchlistPanel()">
+  <div class="wc-label">⭐ Watching <span id="wc-count">0</span></div>
+  <div class="wc-items" id="wc-items"></div>
+</div>
+
+<div id="sources-tile">
+  <div id="sources-toggle" onclick="toggleSources()">
+    <span id="sources-arrow">▸</span> Where's the data from?
+  </div>
+  <div id="sources-body">
+    <div class="src-item">
+      <div class="src-name">🛫 Travel Risk Colours</div>
+      <div class="src-desc">Map colours and risk levels come from the <strong>US State Department's travel advisories</strong> — the same system American embassies use to warn travellers. Level 1 (green) means a normal trip, Level 4 (red) means don't go.</div>
+      <a class="src-link" href="https://travel.state.gov/content/travel/en/traveladvisories/traveladvisories.html/" target="_blank">travel.state.gov ↗</a>
+    </div>
+    <div class="src-item">
+      <div class="src-name">📈 Prediction Markets</div>
+      <div class="src-desc"><strong>Polymarket</strong> is a real-money prediction market where people bet on geopolitical events. The percentages shown are live crowd odds — real money means real skin in the game.</div>
+      <a class="src-link" href="https://polymarket.com" target="_blank">polymarket.com ↗</a>
+    </div>
+    <div class="src-item">
+      <div class="src-name">💰 GDP, Inflation & Unemployment</div>
+      <div class="src-desc">From the <strong>IMF World Economic Outlook</strong> (Oct 2025), published twice a year. These are the IMF's best estimates for each country's economy — used by finance ministers and central banks worldwide.</div>
+      <a class="src-link" href="https://www.imf.org/en/Publications/WEO" target="_blank">IMF World Economic Outlook ↗</a>
+    </div>
+    <div class="src-item">
+      <div class="src-name">🤝 Top Trading Partners</div>
+      <div class="src-desc"><strong>UN Comtrade</strong> is the world's most comprehensive trade database, compiled by the United Nations. The top 3 partners shown are the countries each nation trades the most with by total goods value.</div>
+      <a class="src-link" href="https://comtradeplus.un.org" target="_blank">UN Comtrade ↗</a>
+    </div>
+    <div class="src-item">
+      <div class="src-name">🗳️ Western Geopolitical Alignment</div>
+      <div class="src-desc">Based on <strong>UN General Assembly voting patterns</strong>. Researchers Bailey, Strezhnev & Voeten scored each country on a spectrum from western-aligned (+2) to counter-hegemonic (−2, e.g. Iran, North Korea). Countries close together vote similarly and tend to be geopolitical allies.</div>
+      <a class="src-link" href="https://doi.org/10.1177/0022002715595700" target="_blank">Bailey, Strezhnev & Voeten (2017) ↗</a>
+    </div>
+    <div class="src-item">
+      <div class="src-name">🏦 Government Bond Data</div>
+      <div class="src-desc">Bond yields and spreads show how expensive it is for a country to borrow money. A wide <strong>spread vs. US Treasuries</strong> means financial markets see that country as risky. Data reflects indicative mid-2025 market conditions.</div>
+      <a class="src-link" href="https://www.worldgovernmentbonds.com" target="_blank">World Government Bonds ↗</a>
+    </div>
+  </div>
+</div>
+<div id="hint">Scroll to zoom · Click country to explore · Drag to pan</div>
+
+<script>
+// ═══════════════════════════════════════════════════════════════════
+// COUNTRY DATA  —  IMF WEO Oct 2025 · UN Comtrade 2024 · WTO
+// Fields: name, flag, region, risk(1-4), score(0-100),
+//   yield(%), spread(bp vs UST), price, change(1W),
+//   gdp($T nom), gdpGrowth(% real), cpi(%), unemployment(%),
+//   hog:{name,title},  tp:[top-3 trade partners by total trade value]
+// ═══════════════════════════════════════════════════════════════════
+const COUNTRY_DATA = {
+  // ── NORTH AMERICA ──────────────────────────────────────────────────
+  "USA": { name:"United States",    flag:"🇺🇸", region:"Americas",  risk:1, score:8,  yield:4.42, spread:0,    price:96.8, change:+0.12, gdp:29.2,  gdpGrowth:2.0,  cpi:2.7,  unemployment:4.1, hog:{name:"Donald J. Trump",       title:"President"},               tp:["Mexico","Canada","China"], ip:1.92 },
+  "CAN": { name:"Canada",           flag:"🇨🇦", region:"Americas",  risk:1, score:9,  yield:3.68, spread:-74,  price:97.3, change:-0.02, gdp:2.23,  gdpGrowth:1.2,  cpi:1.9,  unemployment:6.7, hog:{name:"Mark Carney",             title:"Prime Minister"},           tp:["United States","China","UK"], ip:1.85 },
+  "MEX": { name:"Mexico",           flag:"🇲🇽", region:"Americas",  risk:3, score:58, yield:9.84, spread:+542, price:87.3, change:+0.28, gdp:1.40,  gdpGrowth:1.1,  cpi:3.6,  unemployment:2.6, hog:{name:"Claudia Sheinbaum",       title:"President"},               tp:["United States","China","Germany"], ip:-0.05 },
+  // ── LATIN AMERICA ──────────────────────────────────────────────────
+  "BRA": { name:"Brazil",           flag:"🇧🇷", region:"Americas",  risk:2, score:45, yield:12.8, spread:+838, price:83.4, change:+0.42, gdp:2.33,  gdpGrowth:3.2,  cpi:5.1,  unemployment:6.2, hog:{name:"Luiz Inácio Lula da Silva",title:"President"},              tp:["China","United States","Argentina"], ip:0.1 },
+  "ARG": { name:"Argentina",        flag:"🇦🇷", region:"Americas",  risk:2, score:50, yield:24.8, spread:+2038,price:70.3, change:+2.40, gdp:0.64,  gdpGrowth:5.5,  cpi:89.0, unemployment:6.5, hog:{name:"Javier Milei",            title:"President"},               tp:["Brazil","China","United States"], ip:-0.15 },
+  "COL": { name:"Colombia",         flag:"🇨🇴", region:"Americas",  risk:3, score:55, yield:10.2, spread:+578, price:86.8, change:+0.35, gdp:0.36,  gdpGrowth:2.5,  cpi:5.4,  unemployment:9.9, hog:{name:"Gustavo Petro",           title:"President"},               tp:["United States","China","Panama"], ip:0.4 },
+  "CHL": { name:"Chile",            flag:"🇨🇱", region:"Americas",  risk:1, score:16, yield:5.10, spread:+68,  price:94.8, change:+0.06, gdp:0.36,  gdpGrowth:2.5,  cpi:4.5,  unemployment:8.8, hog:{name:"Gabriel Boric",           title:"President"},               tp:["China","United States","Japan"], ip:0.65 },
+  "PER": { name:"Peru",             flag:"🇵🇪", region:"Americas",  risk:2, score:32, yield:6.40, spread:+198, price:93.2, change:+0.10, gdp:0.26,  gdpGrowth:3.0,  cpi:2.4,  unemployment:6.9, hog:{name:"Dina Boluarte",           title:"President"},               tp:["China","United States","India"], ip:0.2 },
+  "VEN": { name:"Venezuela",        flag:"🇻🇪", region:"Americas",  risk:4, score:85, yield:31.2, spread:+2678,price:62.4, change:+1.80, gdp:0.10,  gdpGrowth:3.0,  cpi:130,  unemployment:6.0, hog:{name:"Delcy Rodríguez",         title:"Acting President"},         tp:["China","United States","India"], ip:-1.3 },
+  "ECU": { name:"Ecuador",          flag:"🇪🇨", region:"Americas",  risk:3, score:52, yield:10.8, spread:+638, price:86.0, change:+0.30, gdp:0.11,  gdpGrowth:2.4,  cpi:2.5,  unemployment:3.5, hog:{name:"Daniel Noboa",            title:"President"},               tp:["United States","China","Colombia"], ip:0.15 },
+  "BOL": { name:"Bolivia",          flag:"🇧🇴", region:"Americas",  risk:3, score:48, yield:null,  spread:null, price:null, change:null,  gdp:0.045, gdpGrowth:1.8,  cpi:3.5,  unemployment:4.5, hog:{name:"Luis Arce",               title:"President"},               tp:["Brazil","Argentina","China"], ip:-0.85 },
+  "PRY": { name:"Paraguay",         flag:"🇵🇾", region:"Americas",  risk:2, score:30, yield:null,  spread:null, price:null, change:null,  gdp:0.044, gdpGrowth:3.8,  cpi:4.2,  unemployment:6.2, hog:{name:"Santiago Peña",           title:"President"},               tp:["Brazil","Argentina","Chile"], ip:0.0 },
+  "URY": { name:"Uruguay",          flag:"🇺🇾", region:"Americas",  risk:1, score:18, yield:7.20, spread:+278, price:91.0, change:+0.08, gdp:0.082, gdpGrowth:3.1,  cpi:5.0,  unemployment:8.0, hog:{name:"Yamandú Orsi",            title:"President"},               tp:["Brazil","China","United States"], ip:0.75 },
+  "GTM": { name:"Guatemala",        flag:"🇬🇹", region:"Americas",  risk:2, score:38, yield:null,  spread:null, price:null, change:null,  gdp:0.097, gdpGrowth:3.5,  cpi:3.4,  unemployment:2.2, hog:{name:"Bernardo Arévalo",        title:"President"},               tp:["United States","Mexico","El Salvador"], ip:0.25 },
+  "HND": { name:"Honduras",         flag:"🇭🇳", region:"Americas",  risk:3, score:56, yield:null,  spread:null, price:null, change:null,  gdp:0.034, gdpGrowth:3.4,  cpi:5.0,  unemployment:5.1, hog:{name:"Xiomara Castro",          title:"President"},               tp:["United States","Guatemala","El Salvador"], ip:0.1 },
+  "SLV": { name:"El Salvador",      flag:"🇸🇻", region:"Americas",  risk:2, score:40, yield:null,  spread:null, price:null, change:null,  gdp:0.034, gdpGrowth:3.2,  cpi:1.9,  unemployment:2.9, hog:{name:"Nayib Bukele",            title:"President"},               tp:["United States","Guatemala","Honduras"], ip:0.3 },
+  "NIC": { name:"Nicaragua",        flag:"🇳🇮", region:"Americas",  risk:3, score:55, yield:null,  spread:null, price:null, change:null,  gdp:0.016, gdpGrowth:4.0,  cpi:6.0,  unemployment:4.0, hog:{name:"Daniel Ortega",           title:"President"},               tp:["United States","El Salvador","Honduras"], ip:-1.1 },
+  "CRI": { name:"Costa Rica",       flag:"🇨🇷", region:"Americas",  risk:1, score:14, yield:null,  spread:null, price:null, change:null,  gdp:0.076, gdpGrowth:5.1,  cpi:1.5,  unemployment:7.8, hog:{name:"Rodrigo Chaves",          title:"President"},               tp:["United States","Netherlands","Belgium"], ip:1.25 },
+  "PAN": { name:"Panama",           flag:"🇵🇦", region:"Americas",  risk:2, score:32, yield:null,  spread:null, price:null, change:null,  gdp:0.079, gdpGrowth:3.6,  cpi:1.2,  unemployment:7.6, hog:{name:"José Raúl Mulino",        title:"President"},               tp:["United States","China","Japan"], ip:0.55 },
+  "CUB": { name:"Cuba",             flag:"🇨🇺", region:"Americas",  risk:3, score:60, yield:null,  spread:null, price:null, change:null,  gdp:0.10,  gdpGrowth:-2.0, cpi:30.0, unemployment:1.3, hog:{name:"Miguel Díaz-Canel",       title:"President"},               tp:["China","Venezuela","Spain"], ip:-1.6 },
+  "DOM": { name:"Dominican Rep.",   flag:"🇩🇴", region:"Americas",  risk:2, score:28, yield:null,  spread:null, price:null, change:null,  gdp:0.11,  gdpGrowth:5.2,  cpi:3.4,  unemployment:5.3, hog:{name:"Luis Abinader",           title:"President"},               tp:["United States","China","Switzerland"], ip:0.5 },
+  "JAM": { name:"Jamaica",          flag:"🇯🇲", region:"Americas",  risk:2, score:30, yield:null,  spread:null, price:null, change:null,  gdp:0.018, gdpGrowth:2.0,  cpi:6.5,  unemployment:4.1, hog:{name:"Andrew Holness",          title:"Prime Minister"},           tp:["United States","Trinidad & Tobago","China"], ip:0.6 },
+  "HTI": { name:"Haiti",            flag:"🇭🇹", region:"Americas",  risk:4, score:89, yield:null,  spread:null, price:null, change:null,  gdp:0.020, gdpGrowth:-2.0, cpi:20.0, unemployment:14.5,hog:{name:"Edgard Leblanc Fils",     title:"Transitional Council"},    tp:["United States","Dominican Rep.","China"], ip:0.2 },
+  // ── EUROPE ─────────────────────────────────────────────────────────
+  "DEU": { name:"Germany",          flag:"🇩🇪", region:"Europe",    risk:1, score:10, yield:2.61, spread:-181, price:98.4, change:-0.08, gdp:4.21,  gdpGrowth:0.0,  cpi:2.3,  unemployment:5.5, hog:{name:"Friedrich Merz",          title:"Federal Chancellor"},       tp:["United States","China","France"], ip:1.88 },
+  "GBR": { name:"United Kingdom",   flag:"🇬🇧", region:"Europe",    risk:1, score:12, yield:4.28, spread:-14,  price:96.2, change:-0.14, gdp:3.34,  gdpGrowth:1.1,  cpi:2.6,  unemployment:4.4, hog:{name:"Keir Starmer",            title:"Prime Minister"},           tp:["United States","Germany","Netherlands"], ip:1.9 },
+  "FRA": { name:"France",           flag:"🇫🇷", region:"Europe",    risk:2, score:28, yield:3.28, spread:-114, price:97.1, change:-0.05, gdp:3.13,  gdpGrowth:1.1,  cpi:1.8,  unemployment:7.3, hog:{name:"Emmanuel Macron",         title:"President"},               tp:["Germany","United States","Italy"], ip:1.82 },
+  "ITA": { name:"Italy",            flag:"🇮🇹", region:"Europe",    risk:1, score:22, yield:3.62, spread:-80,  price:97.2, change:+0.06, gdp:2.30,  gdpGrowth:0.7,  cpi:1.3,  unemployment:5.8, hog:{name:"Giorgia Meloni",          title:"Prime Minister"},           tp:["Germany","France","United States"], ip:1.76 },
+  "ESP": { name:"Spain",            flag:"🇪🇸", region:"Europe",    risk:2, score:24, yield:3.24, spread:-118, price:97.5, change:+0.02, gdp:1.73,  gdpGrowth:3.2,  cpi:2.3,  unemployment:10.6,hog:{name:"Pedro Sánchez",           title:"Prime Minister"},           tp:["France","Germany","United States"], ip:1.7 },
+  "NLD": { name:"Netherlands",      flag:"🇳🇱", region:"Europe",    risk:1, score:8,  yield:2.72, spread:-170, price:98.2, change:-0.04, gdp:1.19,  gdpGrowth:1.0,  cpi:2.9,  unemployment:3.7, hog:{name:"Dick Schoof",             title:"Prime Minister"},           tp:["Germany","Belgium","United Kingdom"], ip:1.85 },
+  "POL": { name:"Poland",           flag:"🇵🇱", region:"Europe",    risk:1, score:20, yield:5.48, spread:+106, price:94.6, change:+0.12, gdp:0.84,  gdpGrowth:3.0,  cpi:4.7,  unemployment:5.0, hog:{name:"Donald Tusk",             title:"Prime Minister"},           tp:["Germany","Czech Republic","France"], ip:1.72 },
+  "BEL": { name:"Belgium",          flag:"🇧🇪", region:"Europe",    risk:1, score:10, yield:3.05, spread:-137, price:97.6, change:-0.02, gdp:0.65,  gdpGrowth:1.2,  cpi:3.2,  unemployment:5.4, hog:{name:"Alexander De Croo",       title:"Prime Minister"},           tp:["Germany","France","Netherlands"], ip:1.8 },
+  "SWE": { name:"Sweden",           flag:"🇸🇪", region:"Europe",    risk:1, score:8,  yield:2.48, spread:-194, price:98.7, change:-0.03, gdp:0.61,  gdpGrowth:1.4,  cpi:1.8,  unemployment:8.4, hog:{name:"Ulf Kristersson",         title:"Prime Minister"},           tp:["United States","Germany","Norway"], ip:1.84 },
+  "CHE": { name:"Switzerland",      flag:"🇨🇭", region:"Europe",    risk:1, score:5,  yield:0.72, spread:-370, price:99.5, change:-0.01, gdp:0.94,  gdpGrowth:1.8,  cpi:0.3,  unemployment:2.6, hog:{name:"Karin Keller-Sutter",     title:"Federal President"},        tp:["Germany","United States","Italy"], ip:1.78 },
+  "NOR": { name:"Norway",           flag:"🇳🇴", region:"Europe",    risk:1, score:5,  yield:3.84, spread:-58,  price:97.0, change:+0.02, gdp:0.56,  gdpGrowth:1.6,  cpi:3.1,  unemployment:3.9, hog:{name:"Jonas Gahr Støre",        title:"Prime Minister"},           tp:["United Kingdom","Germany","Netherlands"], ip:1.88 },
+  "DNK": { name:"Denmark",          flag:"🇩🇰", region:"Europe",    risk:1, score:6,  yield:2.65, spread:-177, price:98.3, change:-0.03, gdp:0.41,  gdpGrowth:2.5,  cpi:2.3,  unemployment:5.0, hog:{name:"Mette Frederiksen",       title:"Prime Minister"},           tp:["Germany","Sweden","United States"], ip:1.87 },
+  "AUT": { name:"Austria",          flag:"🇦🇹", region:"Europe",    risk:1, score:9,  yield:3.05, spread:-137, price:97.5, change:-0.02, gdp:0.54,  gdpGrowth:0.8,  cpi:3.0,  unemployment:5.2, hog:{name:"Herbert Kickl",           title:"Chancellor"},               tp:["Germany","Italy","United States"], ip:1.72 },
+  "FIN": { name:"Finland",          flag:"🇫🇮", region:"Europe",    risk:1, score:7,  yield:2.85, spread:-157, price:97.8, change:-0.02, gdp:0.30,  gdpGrowth:1.5,  cpi:1.8,  unemployment:7.5, hog:{name:"Petteri Orpo",            title:"Prime Minister"},           tp:["Germany","Sweden","Netherlands"], ip:1.85 },
+  "PRT": { name:"Portugal",         flag:"🇵🇹", region:"Europe",    risk:1, score:12, yield:3.06, spread:-136, price:97.6, change:0,     gdp:0.29,  gdpGrowth:2.0,  cpi:2.6,  unemployment:6.2, hog:{name:"Luís Montenegro",         title:"Prime Minister"},           tp:["Spain","Germany","France"], ip:1.74 },
+  "IRL": { name:"Ireland",          flag:"🇮🇪", region:"Europe",    risk:1, score:7,  yield:2.82, spread:-160, price:98.0, change:-0.03, gdp:0.57,  gdpGrowth:9.1,  cpi:1.8,  unemployment:4.3, hog:{name:"Micheál Martin",          title:"Taoiseach"},                tp:["United States","Belgium","Germany"], ip:1.83 },
+  "GRC": { name:"Greece",           flag:"🇬🇷", region:"Europe",    risk:1, score:15, yield:3.46, spread:-96,  price:97.0, change:+0.04, gdp:0.25,  gdpGrowth:2.3,  cpi:2.9,  unemployment:9.8, hog:{name:"Kyriakos Mitsotakis",     title:"Prime Minister"},           tp:["Germany","Italy","Cyprus"], ip:1.6 },
+  "CZE": { name:"Czech Republic",   flag:"🇨🇿", region:"Europe",    risk:1, score:12, yield:4.20, spread:-22,  price:96.8, change:+0.05, gdp:0.34,  gdpGrowth:1.5,  cpi:2.7,  unemployment:2.6, hog:{name:"Petr Pavel",              title:"President"},                tp:["Germany","Slovakia","Poland"], ip:1.68 },
+  "HUN": { name:"Hungary",          flag:"🇭🇺", region:"Europe",    risk:2, score:26, yield:6.68, spread:+226, price:91.4, change:+0.08, gdp:0.23,  gdpGrowth:1.5,  cpi:4.5,  unemployment:4.3, hog:{name:"Viktor Orbán",            title:"Prime Minister"},           tp:["Germany","Austria","Slovakia"], ip:1.1 },
+  "ROU": { name:"Romania",          flag:"🇷🇴", region:"Europe",    risk:2, score:24, yield:7.22, spread:+280, price:90.8, change:+0.14, gdp:0.36,  gdpGrowth:2.3,  cpi:5.0,  unemployment:5.4, hog:{name:"Călin Georgescu",         title:"President"},                tp:["Germany","Italy","Hungary"], ip:1.55 },
+  "BGR": { name:"Bulgaria",         flag:"🇧🇬", region:"Europe",    risk:1, score:18, yield:4.12, spread:-30,  price:96.8, change:+0.05, gdp:0.10,  gdpGrowth:2.5,  cpi:2.3,  unemployment:4.8, hog:{name:"Rumen Radev",             title:"President"},                tp:["Germany","Romania","Turkey"], ip:1.45 },
+  "SRB": { name:"Serbia",           flag:"🇷🇸", region:"Europe",    risk:2, score:30, yield:4.22, spread:-20,  price:97.0, change:+0.04, gdp:0.074, gdpGrowth:3.8,  cpi:4.0,  unemployment:9.0, hog:{name:"Aleksandar Vučić",        title:"President"},                tp:["Germany","Italy","China"], ip:0.4 },
+  "HRV": { name:"Croatia",          flag:"🇭🇷", region:"Europe",    risk:1, score:14, yield:3.25, spread:-117, price:97.5, change:+0.02, gdp:0.079, gdpGrowth:3.2,  cpi:3.5,  unemployment:5.6, hog:{name:"Zoran Milanović",         title:"President"},                tp:["Italy","Germany","Slovenia"], ip:1.6 },
+  "SVK": { name:"Slovakia",         flag:"🇸🇰", region:"Europe",    risk:1, score:15, yield:3.50, spread:-92,  price:97.1, change:+0.04, gdp:0.13,  gdpGrowth:2.0,  cpi:3.8,  unemployment:5.5, hog:{name:"Peter Pellegrini",        title:"President"},                tp:["Germany","Czech Republic","France"], ip:1.45 },
+  "SVN": { name:"Slovenia",         flag:"🇸🇮", region:"Europe",    risk:1, score:12, yield:3.25, spread:-117, price:97.4, change:+0.02, gdp:0.065, gdpGrowth:2.4,  cpi:1.9,  unemployment:3.4, hog:{name:"Nataša Pirc Musar",       title:"President"},                tp:["Germany","Italy","Austria"], ip:1.65 },
+  "BIH": { name:"Bosnia & Herz.",   flag:"🇧🇦", region:"Europe",    risk:2, score:32, yield:null,  spread:null, price:null, change:null,  gdp:0.026, gdpGrowth:2.0,  cpi:2.0,  unemployment:10.5,hog:{name:"Denis Bećirović (chair)",  title:"Presidency Chair"},         tp:["Croatia","Germany","Serbia"], ip:0.55 },
+  "MKD": { name:"N. Macedonia",     flag:"🇲🇰", region:"Europe",    risk:2, score:28, yield:null,  spread:null, price:null, change:null,  gdp:0.014, gdpGrowth:2.0,  cpi:2.8,  unemployment:13.8,hog:{name:"Gordana Siljanovska-Davkova",title:"President"},              tp:["Germany","Serbia","Bulgaria"], ip:0.6 },
+  "ALB": { name:"Albania",          flag:"🇦🇱", region:"Europe",    risk:2, score:28, yield:null,  spread:null, price:null, change:null,  gdp:0.024, gdpGrowth:3.6,  cpi:2.2,  unemployment:10.0,hog:{name:"Bajram Begaj",            title:"President"},                tp:["Italy","Greece","Serbia"], ip:0.9 },
+  "MDA": { name:"Moldova",          flag:"🇲🇩", region:"Europe",    risk:2, score:38, yield:null,  spread:null, price:null, change:null,  gdp:0.016, gdpGrowth:3.0,  cpi:6.5,  unemployment:3.9, hog:{name:"Maia Sandu",              title:"President"},                tp:["Romania","Italy","Germany"], ip:0.8 },
+  "BLR": { name:"Belarus",          flag:"🇧🇾", region:"Europe",    risk:3, score:65, yield:null,  spread:null, price:null, change:null,  gdp:0.080, gdpGrowth:4.0,  cpi:6.5,  unemployment:3.5, hog:{name:"Alexander Lukashenko",    title:"President"},                tp:["Russia","China","Germany"], ip:-1.45 },
+  "UKR": { name:"Ukraine",          flag:"🇺🇦", region:"Europe",    risk:4, score:92, yield:18.9, spread:+1448,price:74.2, change:+1.10, gdp:0.19,  gdpGrowth:3.5,  cpi:11.0, unemployment:15.8,hog:{name:"Volodymyr Zelensky",      title:"President"},                tp:["China","Poland","Germany"], ip:1.3 },
+  "RUS": { name:"Russia",           flag:"🇷🇺", region:"Europe",    risk:4, score:88, yield:16.4, spread:+1198,price:78.5, change:+0.65, gdp:2.26,  gdpGrowth:3.6,  cpi:9.5,  unemployment:2.4, hog:{name:"Vladimir Putin",          title:"President"},                tp:["China","India","Turkey"], ip:-1.4 },
+  "GEO": { name:"Georgia",          flag:"🇬🇪", region:"Europe",    risk:2, score:35, yield:null,  spread:null, price:null, change:null,  gdp:0.031, gdpGrowth:8.0,  cpi:3.5,  unemployment:14.0,hog:{name:"Mikheil Kavelashvili",    title:"President"},                tp:["Russia","Turkey","Azerbaijan"], ip:0.85 },
+  "TUR": { name:"Turkey",           flag:"🇹🇷", region:"Europe",    risk:2, score:55, yield:27.5, spread:+2308,price:68.2, change:+1.20, gdp:1.16,  gdpGrowth:2.8,  cpi:41.3, unemployment:8.7, hog:{name:"Recep Tayyip Erdoğan",   title:"President"},                tp:["Germany","Russia","China"], ip:0.1 },
+  "LUX": { name:"Luxembourg",       flag:"🇱🇺", region:"Europe",    risk:1, score:5,  yield:2.80, spread:-162, price:98.1, change:-0.02, gdp:0.094, gdpGrowth:1.5,  cpi:2.4,  unemployment:5.2, hog:{name:"Xavier Bettel",           title:"Prime Minister"},           tp:["Germany","Belgium","France"], ip:1.85 },
+  "ISL": { name:"Iceland",          flag:"🇮🇸", region:"Europe",    risk:1, score:7,  yield:null,  spread:null, price:null, change:null,  gdp:0.030, gdpGrowth:2.5,  cpi:4.8,  unemployment:3.4, hog:{name:"Kristrún Frostadóttir",   title:"Prime Minister"},           tp:["Netherlands","Germany","Denmark"], ip:1.9 },
+  "CYP": { name:"Cyprus",           flag:"🇨🇾", region:"Europe",    risk:1, score:14, yield:null,  spread:null, price:null, change:null,  gdp:0.033, gdpGrowth:3.5,  cpi:2.5,  unemployment:6.0, hog:{name:"Nikos Christodoulides",   title:"President"},                tp:["Greece","United Kingdom","Germany"], ip:1.55 },
+  "MLT": { name:"Malta",            flag:"🇲🇹", region:"Europe",    risk:1, score:6,  yield:null,  spread:null, price:null, change:null,  gdp:0.022, gdpGrowth:5.0,  cpi:2.6,  unemployment:3.1, hog:{name:"Robert Abela",            title:"Prime Minister"},           tp:["Italy","Germany","United Kingdom"], ip:1.7 },
+  "EST": { name:"Estonia",          flag:"🇪🇪", region:"Europe",    risk:1, score:12, yield:null,  spread:null, price:null, change:null,  gdp:0.040, gdpGrowth:1.5,  cpi:4.5,  unemployment:7.5, hog:{name:"Alar Karis",              title:"President"},                tp:["Finland","Sweden","Latvia"], ip:1.8 },
+  "LVA": { name:"Latvia",           flag:"🇱🇻", region:"Europe",    risk:1, score:12, yield:null,  spread:null, price:null, change:null,  gdp:0.045, gdpGrowth:2.5,  cpi:2.8,  unemployment:6.5, hog:{name:"Edgars Rinkēvičs",        title:"President"},                tp:["Lithuania","Estonia","Germany"], ip:1.78 },
+  "LTU": { name:"Lithuania",        flag:"🇱🇹", region:"Europe",    risk:1, score:12, yield:null,  spread:null, price:null, change:null,  gdp:0.079, gdpGrowth:2.8,  cpi:2.3,  unemployment:6.0, hog:{name:"Gitanas Nausėda",         title:"President"},                tp:["Latvia","Poland","Germany"], ip:1.79 },
+  // ── ASIA-PACIFIC ───────────────────────────────────────────────────
+  "CHN": { name:"China",            flag:"🇨🇳", region:"Asia",      risk:2, score:42, yield:2.18, spread:-224, price:98.6, change:-0.06, gdp:18.53, gdpGrowth:4.8,  cpi:0.2,  unemployment:5.1, hog:{name:"Xi Jinping",              title:"President / Gen. Secretary"}, tp:["United States","Japan","South Korea"], ip:-1.3 },
+  "JPN": { name:"Japan",            flag:"🇯🇵", region:"Asia",      risk:1, score:11, yield:1.52, spread:-290, price:99.1, change:+0.03, gdp:4.39,  gdpGrowth:0.5,  cpi:3.6,  unemployment:2.5, hog:{name:"Sanae Takaichi",          title:"Prime Minister"},           tp:["United States","China","South Korea"], ip:1.68 },
+  "IND": { name:"India",            flag:"🇮🇳", region:"Asia",      risk:2, score:40, yield:6.98, spread:+256, price:91.2, change:-0.11, gdp:4.27,  gdpGrowth:6.5,  cpi:4.5,  unemployment:8.0, hog:{name:"Narendra Modi",           title:"Prime Minister"},           tp:["United States","China","UAE"], ip:0.15 },
+  "KOR": { name:"South Korea",      flag:"🇰🇷", region:"Asia",      risk:1, score:18, yield:3.22, spread:-120, price:97.4, change:-0.06, gdp:1.73,  gdpGrowth:2.1,  cpi:1.9,  unemployment:2.8, hog:{name:"Han Duck-soo (Acting)",   title:"Acting President"},         tp:["China","United States","Vietnam"], ip:1.45 },
+  "AUS": { name:"Australia",        flag:"🇦🇺", region:"Asia-Pac",  risk:1, score:7,  yield:4.55, spread:+13,  price:96.5, change:+0.08, gdp:1.83,  gdpGrowth:1.5,  cpi:2.4,  unemployment:4.0, hog:{name:"Anthony Albanese",        title:"Prime Minister"},           tp:["China","Japan","United States"], ip:1.8 },
+  "IDN": { name:"Indonesia",        flag:"🇮🇩", region:"Asia",      risk:2, score:38, yield:6.82, spread:+240, price:91.8, change:+0.09, gdp:1.47,  gdpGrowth:5.0,  cpi:1.6,  unemployment:4.9, hog:{name:"Prabowo Subianto",        title:"President"},                tp:["China","United States","Japan"], ip:-0.1 },
+  "TWN": { name:"Taiwan",           flag:"🇹🇼", region:"Asia",      risk:2, score:48, yield:1.82, spread:-260, price:98.8, change:-0.02, gdp:0.77,  gdpGrowth:3.1,  cpi:2.2,  unemployment:3.3, hog:{name:"Lai Ching-te",            title:"President"},                tp:["China","United States","Japan"], ip:1.55 },
+  "THA": { name:"Thailand",         flag:"🇹🇭", region:"Asia",      risk:1, score:28, yield:2.58, spread:-184, price:98.2, change:-0.02, gdp:0.57,  gdpGrowth:2.8,  cpi:1.1,  unemployment:1.1, hog:{name:"Paetongtarn Shinawatra",  title:"Prime Minister"},           tp:["China","United States","Japan"], ip:0.3 },
+  "MYS": { name:"Malaysia",         flag:"🇲🇾", region:"Asia",      risk:2, score:30, yield:3.92, spread:-50,  price:96.8, change:+0.04, gdp:0.45,  gdpGrowth:5.1,  cpi:1.8,  unemployment:3.4, hog:{name:"Anwar Ibrahim",           title:"Prime Minister"},           tp:["China","Singapore","United States"], ip:-0.15 },
+  "PHL": { name:"Philippines",      flag:"🇵🇭", region:"Asia",      risk:2, score:36, yield:6.64, spread:+222, price:92.3, change:+0.08, gdp:0.45,  gdpGrowth:5.5,  cpi:3.1,  unemployment:3.2, hog:{name:"Ferdinand Marcos Jr.",    title:"President"},                tp:["Japan","United States","China"], ip:0.8 },
+  "VNM": { name:"Vietnam",          flag:"🇻🇳", region:"Asia",      risk:2, score:32, yield:2.40, spread:-202, price:98.5, change:+0.01, gdp:0.45,  gdpGrowth:7.1,  cpi:2.8,  unemployment:2.3, hog:{name:"To Lam",                  title:"Gen. Secretary / President"}, tp:["United States","China","South Korea"], ip:-0.8 },
+  "SGP": { name:"Singapore",        flag:"🇸🇬", region:"Asia",      risk:1, score:5,  yield:3.25, spread:-117, price:97.3, change:-0.02, gdp:0.51,  gdpGrowth:3.7,  cpi:2.2,  unemployment:2.0, hog:{name:"Lawrence Wong",           title:"Prime Minister"},           tp:["China","Malaysia","United States"], ip:0.9 },
+  "NZL": { name:"New Zealand",      flag:"🇳🇿", region:"Asia-Pac",  risk:1, score:6,  yield:4.85, spread:+43,  price:95.8, change:+0.04, gdp:0.25,  gdpGrowth:0.8,  cpi:2.2,  unemployment:5.1, hog:{name:"Christopher Luxon",       title:"Prime Minister"},           tp:["Australia","China","United States"], ip:1.82 },
+  "PAK": { name:"Pakistan",         flag:"🇵🇰", region:"Asia",      risk:3, score:70, yield:21.5, spread:+1708,price:72.8, change:+0.30, gdp:0.38,  gdpGrowth:2.4,  cpi:6.0,  unemployment:6.3, hog:{name:"Asif Ali Zardari",        title:"President"},                tp:["China","UAE","United States"], ip:-0.4 },
+  "BGD": { name:"Bangladesh",       flag:"🇧🇩", region:"Asia",      risk:2, score:40, yield:null,  spread:null, price:null, change:null,  gdp:0.45,  gdpGrowth:4.5,  cpi:9.5,  unemployment:4.3, hog:{name:"Muhammad Yunus",          title:"Chief Adviser"},            tp:["United States","Germany","United Kingdom"], ip:-0.25 },
+  "LKA": { name:"Sri Lanka",        flag:"🇱🇰", region:"Asia",      risk:3, score:55, yield:null,  spread:null, price:null, change:null,  gdp:0.097, gdpGrowth:5.0,  cpi:2.5,  unemployment:4.5, hog:{name:"Anura Kumara Dissanayake",title:"President"},                tp:["United States","United Kingdom","India"], ip:-0.35 },
+  "NPL": { name:"Nepal",            flag:"🇳🇵", region:"Asia",      risk:2, score:38, yield:null,  spread:null, price:null, change:null,  gdp:0.044, gdpGrowth:4.0,  cpi:4.0,  unemployment:11.0,hog:{name:"K.P. Sharma Oli",         title:"Prime Minister"},           tp:["India","China","UAE"], ip:-0.2 },
+  "MMR": { name:"Myanmar",          flag:"🇲🇲", region:"Asia",      risk:4, score:82, yield:null,  spread:null, price:null, change:null,  gdp:0.065, gdpGrowth:-1.0, cpi:8.0,  unemployment:2.9, hog:{name:"Min Aung Hlaing",         title:"SAC Chairman / PM"},        tp:["China","Thailand","India"], ip:-0.9 },
+  "KHM": { name:"Cambodia",         flag:"🇰🇭", region:"Asia",      risk:2, score:35, yield:null,  spread:null, price:null, change:null,  gdp:0.034, gdpGrowth:6.0,  cpi:2.0,  unemployment:0.3, hog:{name:"Hun Manet",               title:"Prime Minister"},           tp:["United States","China","Vietnam"], ip:-0.95 },
+  "LAO": { name:"Laos",             flag:"🇱🇦", region:"Asia",      risk:3, score:50, yield:null,  spread:null, price:null, change:null,  gdp:0.016, gdpGrowth:3.6,  cpi:22.0, unemployment:1.2, hog:{name:"Thongloun Sisoulith",     title:"President"},                tp:["Thailand","China","Vietnam"], ip:-1.1 },
+  "MNG": { name:"Mongolia",         flag:"🇲🇳", region:"Asia",      risk:2, score:36, yield:null,  spread:null, price:null, change:null,  gdp:0.023, gdpGrowth:6.0,  cpi:8.0,  unemployment:5.2, hog:{name:"Khürelbaatar Ukhnaa",     title:"Prime Minister"},           tp:["China","Russia","United States"], ip:-0.55 },
+  "PRK": { name:"North Korea",      flag:"🇰🇵", region:"Asia",      risk:4, score:98, yield:null,  spread:null, price:null, change:null,  gdp:null,  gdpGrowth:null, cpi:null, unemployment:null,hog:{name:"Kim Jong-un",             title:"Supreme Leader"},           tp:["China","Russia","India"], ip:-2.0 },
+  "AFG": { name:"Afghanistan",      flag:"🇦🇫", region:"Asia",      risk:4, score:97, yield:null,  spread:null, price:null, change:null,  gdp:0.014, gdpGrowth:-2.0, cpi:8.0,  unemployment:14.0,hog:{name:"Hibatullah Akhundzada",   title:"Supreme Leader, Taliban"},  tp:["Pakistan","India","China"], ip:-1.2 },
+  "KAZ": { name:"Kazakhstan",       flag:"🇰🇿", region:"Asia",      risk:2, score:35, yield:null,  spread:null, price:null, change:null,  gdp:0.27,  gdpGrowth:4.8,  cpi:8.5,  unemployment:4.8, hog:{name:"Kassym-Jomart Tokayev",   title:"President"},                tp:["China","Russia","Italy"], ip:-0.7 },
+  "UZB": { name:"Uzbekistan",       flag:"🇺🇿", region:"Asia",      risk:2, score:35, yield:null,  spread:null, price:null, change:null,  gdp:0.100, gdpGrowth:6.5,  cpi:10.0, unemployment:8.0, hog:{name:"Shavkat Mirziyoyev",      title:"President"},                tp:["Russia","China","Kazakhstan"], ip:-0.6 },
+  "TKM": { name:"Turkmenistan",     flag:"🇹🇲", region:"Asia",      risk:3, score:55, yield:null,  spread:null, price:null, change:null,  gdp:0.060, gdpGrowth:3.5,  cpi:8.0,  unemployment:5.0, hog:{name:"Serdar Berdimuhamedow",   title:"President"},                tp:["China","Russia","Turkey"], ip:-0.9 },
+  "KGZ": { name:"Kyrgyzstan",       flag:"🇰🇬", region:"Asia",      risk:2, score:40, yield:null,  spread:null, price:null, change:null,  gdp:0.014, gdpGrowth:7.0,  cpi:7.0,  unemployment:4.0, hog:{name:"Sadyr Japarov",           title:"President"},                tp:["Russia","China","Kazakhstan"], ip:-0.65 },
+  "TJK": { name:"Tajikistan",       flag:"🇹🇯", region:"Asia",      risk:3, score:50, yield:null,  spread:null, price:null, change:null,  gdp:0.013, gdpGrowth:8.0,  cpi:5.0,  unemployment:7.0, hog:{name:"Emomali Rahmon",          title:"President"},                tp:["Russia","China","Kazakhstan"], ip:-0.75 },
+  "AZE": { name:"Azerbaijan",       flag:"🇦🇿", region:"Asia",      risk:2, score:42, yield:null,  spread:null, price:null, change:null,  gdp:0.072, gdpGrowth:2.5,  cpi:3.8,  unemployment:5.5, hog:{name:"Ilham Aliyev",            title:"President"},                tp:["Russia","Turkey","Italy"], ip:-0.3 },
+  // ── MIDDLE EAST & NORTH AFRICA ─────────────────────────────────────
+  "SAU": { name:"Saudi Arabia",     flag:"🇸🇦", region:"MENA",      risk:2, score:44, yield:5.24, spread:+82,  price:95.2, change:+0.04, gdp:1.13,  gdpGrowth:1.3,  cpi:2.0,  unemployment:7.7, hog:{name:"King Salman bin Abdulaziz",title:"King"},                    tp:["China","India","Japan"], ip:-0.5 },
+  "ARE": { name:"UAE",              flag:"🇦🇪", region:"MENA",      risk:1, score:18, yield:4.88, spread:+46,  price:95.5, change:+0.04, gdp:0.54,  gdpGrowth:4.1,  cpi:2.3,  unemployment:3.1, hog:{name:"Sheikh Mohamed bin Zayed", title:"President"},               tp:["India","China","Japan"], ip:0.0 },
+  "IRN": { name:"Iran",             flag:"🇮🇷", region:"MENA",      risk:4, score:90, yield:22.0, spread:+1758,price:71.5, change:+0.40, gdp:0.40,  gdpGrowth:3.3,  cpi:35.0, unemployment:9.1, hog:{name:"Ali Khamenei",            title:"Supreme Leader"},           tp:["China","UAE","Turkey"], ip:-1.9 },
+  "IRQ": { name:"Iraq",             flag:"🇮🇶", region:"MENA",      risk:3, score:75, yield:null,  spread:null, price:null, change:null,  gdp:0.28,  gdpGrowth:2.7,  cpi:3.5,  unemployment:15.5,hog:{name:"Abdul Latif Rashid",      title:"President"},                tp:["China","India","Turkey"], ip:-0.8 },
+  "ISR": { name:"Israel",           flag:"🇮🇱", region:"MENA",      risk:3, score:72, yield:4.98, spread:+56,  price:95.8, change:+0.22, gdp:0.53,  gdpGrowth:1.2,  cpi:3.5,  unemployment:3.4, hog:{name:"Benjamin Netanyahu",      title:"Prime Minister"},           tp:["United States","China","United Kingdom"], ip:1.3 },
+  "EGY": { name:"Egypt",            flag:"🇪🇬", region:"MENA",      risk:3, score:62, yield:29.4, spread:+2498,price:65.8, change:+0.85, gdp:0.42,  gdpGrowth:3.8,  cpi:24.1, unemployment:6.7, hog:{name:"Abdel Fattah el-Sisi",   title:"President"},                tp:["China","United States","Saudi Arabia"], ip:-0.55 },
+  "JOR": { name:"Jordan",           flag:"🇯🇴", region:"MENA",      risk:2, score:35, yield:null,  spread:null, price:null, change:null,  gdp:0.051, gdpGrowth:2.5,  cpi:2.8,  unemployment:21.5,hog:{name:"King Abdullah II",        title:"King"},                    tp:["United States","Saudi Arabia","India"], ip:0.05 },
+  "QAT": { name:"Qatar",            flag:"🇶🇦", region:"MENA",      risk:1, score:20, yield:4.92, spread:+50,  price:95.7, change:+0.02, gdp:0.22,  gdpGrowth:1.5,  cpi:1.2,  unemployment:0.1, hog:{name:"Sheikh Tamim bin Hamad",  title:"Emir"},                    tp:["Japan","South Korea","India"], ip:-0.3 },
+  "KWT": { name:"Kuwait",           flag:"🇰🇼", region:"MENA",      risk:2, score:28, yield:null,  spread:null, price:null, change:null,  gdp:0.12,  gdpGrowth:1.2,  cpi:3.0,  unemployment:2.5, hog:{name:"Sheikh Meshal Al-Jaber",  title:"Emir"},                    tp:["South Korea","China","Japan"], ip:-0.05 },
+  "MAR": { name:"Morocco",          flag:"🇲🇦", region:"MENA",      risk:2, score:30, yield:null,  spread:null, price:null, change:null,  gdp:0.15,  gdpGrowth:3.5,  cpi:1.2,  unemployment:13.5,hog:{name:"King Mohammed VI",        title:"King"},                    tp:["Spain","France","India"], ip:0.15 },
+  "DZA": { name:"Algeria",          flag:"🇩🇿", region:"MENA",      risk:2, score:40, yield:null,  spread:null, price:null, change:null,  gdp:0.26,  gdpGrowth:3.8,  cpi:4.5,  unemployment:11.0,hog:{name:"Abdelmadjid Tebboune",    title:"President"},                tp:["Italy","France","Spain"], ip:-0.9 },
+  "TUN": { name:"Tunisia",          flag:"🇹🇳", region:"MENA",      risk:3, score:52, yield:null,  spread:null, price:null, change:null,  gdp:0.049, gdpGrowth:1.5,  cpi:6.0,  unemployment:15.3,hog:{name:"Kais Saied",              title:"President"},                tp:["France","Italy","Germany"], ip:-0.15 },
+  "LBN": { name:"Lebanon",          flag:"🇱🇧", region:"MENA",      risk:3, score:78, yield:null,  spread:null, price:null, change:null,  gdp:0.023, gdpGrowth:-0.5, cpi:22.0, unemployment:11.0,hog:{name:"Joseph Aoun",             title:"President"},                tp:["UAE","Turkey","Saudi Arabia"], ip:-0.6 },
+  "YEM": { name:"Yemen",            flag:"🇾🇪", region:"MENA",      risk:4, score:96, yield:null,  spread:null, price:null, change:null,  gdp:null,  gdpGrowth:null, cpi:null, unemployment:null,hog:{name:"Rashad al-Alimi",         title:"Presidential Council"},    tp:["China","UAE","India"], ip:-1.0 },
+  "SYR": { name:"Syria",            flag:"🇸🇾", region:"MENA",      risk:4, score:94, yield:null,  spread:null, price:null, change:null,  gdp:null,  gdpGrowth:null, cpi:null, unemployment:null,hog:{name:"Ahmad al-Sharaa",         title:"Interim President"},        tp:["UAE","Turkey","Jordan"], ip:-1.85 },
+  "SDN": { name:"Sudan",            flag:"🇸🇩", region:"Africa",    risk:4, score:93, yield:null,  spread:null, price:null, change:null,  gdp:null,  gdpGrowth:null, cpi:null, unemployment:null,hog:{name:"Abdel Fattah al-Burhan",   title:"Sovereignty Council Chair"},tp:["UAE","China","Saudi Arabia"], ip:-1.1 },
+  // ── SUB-SAHARAN AFRICA ─────────────────────────────────────────────
+  "NGA": { name:"Nigeria",          flag:"🇳🇬", region:"Africa",    risk:3, score:65, yield:18.3, spread:+1388,price:76.4, change:+0.55, gdp:0.37,  gdpGrowth:3.2,  cpi:22.0, unemployment:4.3, hog:{name:"Bola Tinubu",             title:"President"},                tp:["India","Spain","Netherlands"], ip:-0.45 },
+  "ZAF": { name:"South Africa",     flag:"🇿🇦", region:"Africa",    risk:3, score:60, yield:9.46, spread:+504, price:88.2, change:+0.18, gdp:0.40,  gdpGrowth:1.0,  cpi:3.0,  unemployment:32.9,hog:{name:"Cyril Ramaphosa",         title:"President"},                tp:["China","Germany","United States"], ip:0.1 },
+  "ETH": { name:"Ethiopia",         flag:"🇪🇹", region:"Africa",    risk:3, score:66, yield:null,  spread:null, price:null, change:null,  gdp:0.16,  gdpGrowth:7.0,  cpi:28.0, unemployment:3.5, hog:{name:"Abiy Ahmed",              title:"Prime Minister"},           tp:["China","United States","UAE"], ip:-0.7 },
+  "KEN": { name:"Kenya",            flag:"🇰🇪", region:"Africa",    risk:3, score:48, yield:null,  spread:null, price:null, change:null,  gdp:0.11,  gdpGrowth:4.6,  cpi:3.5,  unemployment:5.7, hog:{name:"William Ruto",            title:"President"},                tp:["Uganda","Pakistan","Netherlands"], ip:-0.2 },
+  "TZA": { name:"Tanzania",         flag:"🇹🇿", region:"Africa",    risk:2, score:32, yield:null,  spread:null, price:null, change:null,  gdp:0.083, gdpGrowth:5.5,  cpi:3.8,  unemployment:2.5, hog:{name:"Samia Suluhu Hassan",     title:"President"},                tp:["India","China","UAE"], ip:-0.6 },
+  "GHA": { name:"Ghana",            flag:"🇬🇭", region:"Africa",    risk:3, score:55, yield:null,  spread:null, price:null, change:null,  gdp:0.076, gdpGrowth:5.7,  cpi:22.0, unemployment:3.5, hog:{name:"John Mahama",             title:"President"},                tp:["UAE","India","China"], ip:0.05 },
+  "AGO": { name:"Angola",           flag:"🇦🇴", region:"Africa",    risk:3, score:55, yield:null,  spread:null, price:null, change:null,  gdp:0.082, gdpGrowth:3.4,  cpi:23.0, unemployment:8.5, hog:{name:"João Lourenço",           title:"President"},                tp:["China","UAE","India"], ip:-0.95 },
+  "CMR": { name:"Cameroon",         flag:"🇨🇲", region:"Africa",    risk:3, score:52, yield:null,  spread:null, price:null, change:null,  gdp:0.045, gdpGrowth:3.5,  cpi:5.0,  unemployment:3.4, hog:{name:"Paul Biya",               title:"President"},                tp:["China","France","India"], ip:-0.65 },
+  "CIV": { name:"Côte d'Ivoire",    flag:"🇨🇮", region:"Africa",    risk:2, score:35, yield:null,  spread:null, price:null, change:null,  gdp:0.074, gdpGrowth:6.5,  cpi:4.0,  unemployment:2.4, hog:{name:"Alassane Ouattara",       title:"President"},                tp:["Netherlands","United States","France"], ip:-0.15 },
+  "SEN": { name:"Senegal",          flag:"🇸🇳", region:"Africa",    risk:2, score:35, yield:null,  spread:null, price:null, change:null,  gdp:0.029, gdpGrowth:8.8,  cpi:3.0,  unemployment:5.0, hog:{name:"Bassirou Diomaye Faye",   title:"President"},                tp:["Mali","India","France"], ip:-0.1 },
+  "MLI": { name:"Mali",             flag:"🇲🇱", region:"Africa",    risk:3, score:74, yield:null,  spread:null, price:null, change:null,  gdp:0.022, gdpGrowth:2.8,  cpi:3.4,  unemployment:6.7, hog:{name:"Assimi Goïta",            title:"Transitional President"},   tp:["Switzerland","UAE","Australia"], ip:-1.0 },
+  "BFA": { name:"Burkina Faso",     flag:"🇧🇫", region:"Africa",    risk:4, score:80, yield:null,  spread:null, price:null, change:null,  gdp:0.017, gdpGrowth:1.5,  cpi:4.0,  unemployment:5.5, hog:{name:"Ibrahim Traoré",          title:"Transitional President"},   tp:["Switzerland","Côte d'Ivoire","France"], ip:-0.95 },
+  "NER": { name:"Niger",            flag:"🇳🇪", region:"Africa",    risk:4, score:82, yield:null,  spread:null, price:null, change:null,  gdp:0.016, gdpGrowth:6.0,  cpi:4.5,  unemployment:0.5, hog:{name:"Abdourahamane Tchiani",   title:"Junta Chairman"},           tp:["France","China","Nigeria"], ip:-0.85 },
+  "TCD": { name:"Chad",             flag:"🇹🇩", region:"Africa",    risk:3, score:69, yield:null,  spread:null, price:null, change:null,  gdp:0.012, gdpGrowth:2.9,  cpi:4.0,  unemployment:1.5, hog:{name:"Mahamat Idriss Déby",     title:"President"},                tp:["China","France","Cameroon"], ip:-0.9 },
+  "SOM": { name:"Somalia",          flag:"🇸🇴", region:"Africa",    risk:4, score:95, yield:null,  spread:null, price:null, change:null,  gdp:0.011, gdpGrowth:3.0,  cpi:5.0,  unemployment:14.0,hog:{name:"Hassan Sheikh Mohamud",   title:"President"},                tp:["UAE","India","Oman"], ip:-0.75 },
+  "COD": { name:"DR Congo",         flag:"🇨🇩", region:"Africa",    risk:3, score:76, yield:null,  spread:null, price:null, change:null,  gdp:0.066, gdpGrowth:6.6,  cpi:15.0, unemployment:4.5, hog:{name:"Félix Tshisekedi",        title:"President"},                tp:["China","UAE","Zambia"], ip:-0.8 },
+  "CAF": { name:"C. African Rep",   flag:"🇨🇫", region:"Africa",    risk:4, score:91, yield:null,  spread:null, price:null, change:null,  gdp:0.003, gdpGrowth:1.5,  cpi:3.0,  unemployment:7.0, hog:{name:"Faustin-Archange Touadéra",title:"President"},              tp:["China","France","Cameroon"], ip:-1.0 },
+  "LBY": { name:"Libya",            flag:"🇱🇾", region:"Africa",    risk:4, score:88, yield:null,  spread:null, price:null, change:null,  gdp:null,  gdpGrowth:null, cpi:null, unemployment:null,hog:{name:"Mohamed al-Menfi",        title:"Presidential Council Chair"},tp:["Italy","Spain","Germany"], ip:-0.8 },
+  "ZMB": { name:"Zambia",           flag:"🇿🇲", region:"Africa",    risk:3, score:50, yield:null,  spread:null, price:null, change:null,  gdp:0.030, gdpGrowth:4.2,  cpi:16.0, unemployment:13.0,hog:{name:"Hakainde Hichilema",      title:"President"},                tp:["China","UAE","Switzerland"], ip:-0.4 },
+  "ZWE": { name:"Zimbabwe",         flag:"🇿🇼", region:"Africa",    risk:3, score:58, yield:null,  spread:null, price:null, change:null,  gdp:0.033, gdpGrowth:3.0,  cpi:20.0, unemployment:7.0, hog:{name:"Emmerson Mnangagwa",      title:"President"},                tp:["UAE","South Africa","Mozambique"], ip:-1.05 },
+  "MOZ": { name:"Mozambique",       flag:"🇲🇿", region:"Africa",    risk:3, score:62, yield:null,  spread:null, price:null, change:null,  gdp:0.015, gdpGrowth:3.0,  cpi:9.0,  unemployment:3.0, hog:{name:"Daniel Chapo",            title:"President"},                tp:["China","UAE","India"], ip:-0.7 },
+  "NAM": { name:"Namibia",          flag:"🇳🇦", region:"Africa",    risk:2, score:28, yield:null,  spread:null, price:null, change:null,  gdp:0.013, gdpGrowth:3.5,  cpi:5.0,  unemployment:19.0,hog:{name:"Netumbo Nandi-Ndaitwah",   title:"President"},                tp:["South Africa","Botswana","Angola"], ip:-0.25 },
+  "UGA": { name:"Uganda",           flag:"🇺🇬", region:"Africa",    risk:3, score:48, yield:null,  spread:null, price:null, change:null,  gdp:0.049, gdpGrowth:5.3,  cpi:4.5,  unemployment:3.5, hog:{name:"Yoweri Museveni",         title:"President"},                tp:["Kenya","UAE","India"], ip:-0.5 },
+  "SLE": { name:"Sierra Leone",     flag:"🇸🇱", region:"Africa",    risk:3, score:55, yield:null,  spread:null, price:null, change:null,  gdp:0.004, gdpGrowth:4.5,  cpi:32.0, unemployment:4.5, hog:{name:"Julius Maada Bio",        title:"President"},                tp:["Belgium","China","Netherlands"], ip:-0.15 },
+  "LBR": { name:"Liberia",          flag:"🇱🇷", region:"Africa",    risk:3, score:52, yield:null,  spread:null, price:null, change:null,  gdp:0.004, gdpGrowth:5.0,  cpi:10.0, unemployment:3.7, hog:{name:"Joseph Boakai",           title:"President"},                tp:["United States","EU","China"], ip:0.2 },
+  "COG": { name:"Congo",            flag:"🇨🇬", region:"Africa",    risk:3, score:55, yield:null,  spread:null, price:null, change:null,  gdp:0.015, gdpGrowth:3.5,  cpi:3.0,  unemployment:6.0, hog:{name:"Denis Sassou Nguesso",    title:"President"},                tp:["China","India","France"], ip:-0.8 },
+  "PNG": { name:"Papua New Guinea", flag:"🇵🇬", region:"Asia-Pac",  risk:3, score:45, yield:null,  spread:null, price:null, change:null,  gdp:0.030, gdpGrowth:4.5,  cpi:5.8,  unemployment:2.5, hog:{name:"James Marape",            title:"Prime Minister"},           tp:["Australia","Japan","China"], ip:0.25 },
+};
+
+
+
+
+// ═══════════════════════════════════════════════════════════════════
+// POLYMARKET EVENTS — 100 top geopolitics markets (Feb 2026)
+// ═══════════════════════════════════════════════════════════════════
+const POLYMARKET_EVENTS = {
+  "IRN": [
+    { q:"US strikes Iran by June 30, 2026?", pct:33, vol:"$155M", url:"us-strikes-iran-by" },
+    { q:"Israel strikes Iran nuclear facilities in 2026?", pct:38, vol:"$62M", url:"israel-strikes-iran-2026" },
+    { q:"Iran nuclear deal reached in 2026?", pct:28, vol:"$45M", url:"iran-nuclear-deal-2026" },
+    { q:"Khamenei out as Supreme Leader by end of 2026?", pct:22, vol:"$38M", url:"khamenei-out-supreme-leader-2026" },
+    { q:"US strikes Iran before March 31, 2026?", pct:28, vol:"$36M", url:"us-strikes-iran-march-2026" },
+    { q:"Iranian regime collapses in 2026?", pct:18, vol:"$22M", url:"iran-regime-collapse-2026" },
+    { q:"Iran enriches uranium to 90%+ in 2026?", pct:25, vol:"$18M", url:"iran-enrichment-90pct-2026" },
+  ],
+  "RUS": [
+    { q:"Russia-Ukraine ceasefire in 2026?", pct:43, vol:"$74M", url:"russia-ukraine-ceasefire-2026" },
+    { q:"Putin out of power in 2026?", pct:12, vol:"$31M", url:"putin-out-of-power-2026" },
+    { q:"Russia captures Kyiv in 2026?", pct:4, vol:"$18M", url:"russia-captures-kyiv-2026" },
+    { q:"Russia-NATO direct conflict in 2026?", pct:8, vol:"$15M", url:"russia-nato-conflict-2026" },
+    { q:"G7 lifts Russia sanctions in 2026?", pct:14, vol:"$11M", url:"g7-russia-sanctions-lift-2026" },
+  ],
+  "UKR": [
+    { q:"Russia-Ukraine ceasefire in 2026?", pct:43, vol:"$74M", url:"russia-ukraine-ceasefire-2026" },
+    { q:"Ukraine joins NATO in 2026?", pct:8, vol:"$12M", url:"ukraine-nato-2026" },
+    { q:"Ukraine retakes Crimea in 2026?", pct:3, vol:"$9M", url:"ukraine-retake-crimea-2026" },
+    { q:"Ukraine joins EU by 2027?", pct:22, vol:"$14M", url:"ukraine-eu-by-2027" },
+    { q:"Trump ends Ukraine aid in 2026?", pct:35, vol:"$22M", url:"trump-ukraine-aid-ends-2026" },
+  ],
+  "CHN": [
+    { q:"China invades Taiwan in 2026?", pct:5, vol:"$38M", url:"china-invades-taiwan-2026" },
+    { q:"US imposes 100%+ tariffs on China?", pct:22, vol:"$24M", url:"us-100pct-tariffs-china-2026" },
+    { q:"China military drills around Taiwan in 2026?", pct:55, vol:"$14M", url:"china-drills-taiwan-2026" },
+    { q:"China takes control of South China Sea island?", pct:8, vol:"$12M", url:"china-scs-island-2026" },
+    { q:"China economy grows above 5% in 2026?", pct:28, vol:"$11M", url:"china-gdp-5pct-2026" },
+    { q:"US-China trade war escalates in 2026?", pct:44, vol:"$18M", url:"us-china-trade-war-2026" },
+  ],
+  "TWN": [
+    { q:"China invades Taiwan in 2026?", pct:5, vol:"$38M", url:"china-invades-taiwan-2026" },
+    { q:"China invades Taiwan by March 31, 2026?", pct:1, vol:"$22M", url:"china-invades-taiwan-march-2026" },
+    { q:"China invades Taiwan by June 30, 2026?", pct:2, vol:"$19M", url:"china-invades-taiwan-june-2026" },
+    { q:"Taiwan strait military incident in 2026?", pct:28, vol:"$11M", url:"taiwan-strait-incident-2026" },
+    { q:"Taiwan-US arms deal in 2026?", pct:62, vol:"$8M", url:"taiwan-us-arms-2026" },
+  ],
+  "ISR": [
+    { q:"Israel strikes Iran nuclear facilities in 2026?", pct:38, vol:"$62M", url:"israel-strikes-iran-2026" },
+    { q:"Gaza ceasefire holds through mid-2026?", pct:48, vol:"$28M", url:"ceasefire-gaza-holds-2026" },
+    { q:"Hamas returns all hostages by mid-2026?", pct:42, vol:"$19M", url:"hamas-hostages-2026" },
+    { q:"Saudi Arabia normalizes with Israel in 2026?", pct:24, vol:"$16M", url:"saudi-israel-normalize-2026" },
+    { q:"Netanyahu remains PM through 2026?", pct:65, vol:"$14M", url:"netanyahu-pm-2026" },
+    { q:"Israel annexes more West Bank territory?", pct:52, vol:"$9M", url:"israel-west-bank-annex-2026" },
+  ],
+  "VEN": [
+    { q:"Who becomes Venezuela's next president?", pct:66, vol:"$56M", url:"venezuela-president-maduro-raid" },
+    { q:"Maduro out of power by end of 2026?", pct:72, vol:"$32M", url:"maduro-out-2026" },
+    { q:"Venezuela holds free elections in 2026?", pct:28, vol:"$18M", url:"venezuela-elections-2026" },
+    { q:"US sanctions on Venezuela lifted in 2026?", pct:22, vol:"$12M", url:"venezuela-us-sanctions-2026" },
+    { q:"Venezuela economic recovery in 2026?", pct:18, vol:"$8M", url:"venezuela-economy-2026" },
+  ],
+  "SOM": [
+    { q:"US airstrikes in Somalia in 2026?", pct:89, vol:"$9M", url:"us-airstrikes-somalia-2026" },
+    { q:"Al-Shabaab attacks on Mogadishu in 2026?", pct:74, vol:"$5M", url:"al-shabaab-mogadishu-2026" },
+    { q:"Ethiopia-Somalia conflict escalates?", pct:28, vol:"$3M", url:"ethiopia-somalia-2026" },
+  ],
+  "MEX": [
+    { q:"US strikes Mexico cartel targets in 2026?", pct:30, vol:"$11M", url:"us-strikes-mexico-2026" },
+    { q:"US designates Mexican cartels as FTOs?", pct:82, vol:"$9M", url:"us-cartels-fto-2026" },
+    { q:"Mexico recession in 2026?", pct:44, vol:"$6M", url:"mexico-recession-2026" },
+    { q:"Mexico joins US-Canada security pact?", pct:18, vol:"$4M", url:"mexico-us-security-pact-2026" },
+  ],
+  "PRK": [
+    { q:"North Korea conducts nuclear test in 2026?", pct:14, vol:"$11M", url:"nk-nuclear-test-2026" },
+    { q:"North Korea ICBM test in 2026?", pct:38, vol:"$8M", url:"nk-icbm-test-2026" },
+    { q:"Kim Jong-un alive end of 2026?", pct:88, vol:"$6M", url:"kim-jong-un-alive-2026" },
+    { q:"North Korea troops withdraw from Russia?", pct:15, vol:"$5M", url:"nk-troops-russia-2026" },
+  ],
+  "PAK": [
+    { q:"Pakistan-India military conflict in 2026?", pct:11, vol:"$8M", url:"pakistan-india-conflict-2026" },
+    { q:"Pakistan defaults on debt in 2026?", pct:8, vol:"$5M", url:"pakistan-default-2026" },
+    { q:"Pakistan nuclear escalation with India?", pct:4, vol:"$4M", url:"pakistan-nuclear-2026" },
+  ],
+  "IND": [
+    { q:"India-China border clash in 2026?", pct:16, vol:"$7M", url:"india-china-clash-2026" },
+    { q:"India overtakes Japan as 4th largest economy?", pct:62, vol:"$5M", url:"india-japan-economy-2026" },
+    { q:"India-Pakistan conflict in 2026?", pct:11, vol:"$8M", url:"india-pakistan-conflict-2026" },
+  ],
+  "TUR": [
+    { q:"Turkey leaves NATO by end of 2026?", pct:4, vol:"$6M", url:"turkey-nato-exit-2026" },
+    { q:"Turkey inflation below 25% by end of 2026?", pct:52, vol:"$8M", url:"turkey-inflation-25pct-2026" },
+    { q:"Erdogan out of power in 2026?", pct:8, vol:"$4M", url:"erdogan-out-2026" },
+    { q:"Turkey-Greece military incident in 2026?", pct:6, vol:"$3M", url:"turkey-greece-2026" },
+  ],
+  "MMR": [
+    { q:"Myanmar military junta collapses in 2026?", pct:22, vol:"$4M", url:"myanmar-junta-collapse-2026" },
+    { q:"ASEAN sanctions Myanmar in 2026?", pct:18, vol:"$3M", url:"asean-myanmar-sanctions-2026" },
+    { q:"Myanmar civil war ends in 2026?", pct:12, vol:"$3M", url:"myanmar-civil-war-end-2026" },
+  ],
+  "USA": [
+    { q:"US strikes Iran by June 30, 2026?", pct:33, vol:"$155M", url:"us-strikes-iran-by" },
+    { q:"Trump acquires Greenland in 2026?", pct:12, vol:"$48M", url:"trump-acquire-greenland-2026" },
+    { q:"US takes control of Panama Canal in 2026?", pct:8, vol:"$32M", url:"us-panama-canal-2026" },
+    { q:"US imposes 60%+ tariffs on China in 2026?", pct:38, vol:"$24M", url:"us-china-tariffs-60pct-2026" },
+    { q:"US recession in 2026?", pct:30, vol:"$22M", url:"us-recession-2026" },
+    { q:"US invades Venezuela by mid-2026?", pct:4, vol:"$13M", url:"us-invade-venezuela-2026" },
+  ],
+  "GBR": [
+    { q:"UK rejoins EU single market in 2026?", pct:7, vol:"$4M", url:"uk-eu-single-market-2026" },
+    { q:"Scotland independence referendum in 2026?", pct:12, vol:"$3M", url:"scotland-indyref-2026" },
+    { q:"UK-US trade deal signed in 2026?", pct:35, vol:"$7M", url:"uk-us-trade-deal-2026" },
+    { q:"Reform UK wins most seats in 2026 local elections?", pct:28, vol:"$5M", url:"reform-uk-2026" },
+  ],
+  "ARG": [
+    { q:"Argentina dollarizes in 2026?", pct:38, vol:"$12M", url:"argentina-dollarize-2026" },
+    { q:"Argentina IMF deal extended?", pct:64, vol:"$8M", url:"argentina-imf-2026" },
+    { q:"Milei approval above 50% by mid-2026?", pct:44, vol:"$7M", url:"milei-approval-2026" },
+    { q:"Argentina inflation below 50% by end of 2026?", pct:56, vol:"$6M", url:"argentina-inflation-50-2026" },
+  ],
+  "DEU": [
+    { q:"Germany enters recession in 2026?", pct:36, vol:"$8M", url:"germany-recession-2026" },
+    { q:"AfD enters German coalition government?", pct:11, vol:"$6M", url:"afd-coalition-germany-2026" },
+    { q:"Germany increases defense spending above 3% GDP?", pct:44, vol:"$5M", url:"germany-defense-spending-2026" },
+    { q:"Merz survives as Chancellor through 2026?", pct:78, vol:"$4M", url:"merz-chancellor-2026" },
+  ],
+  "FRA": [
+    { q:"Marine Le Pen elected French President in 2027?", pct:34, vol:"$14M", url:"le-pen-president-2027" },
+    { q:"France leaves NATO command structure?", pct:6, vol:"$3M", url:"france-nato-exit-2026" },
+    { q:"Bayrou survives as PM through mid-2026?", pct:52, vol:"$5M", url:"bayrou-pm-2026" },
+  ],
+  "POL": [
+    { q:"Poland increases defense spending above 5% GDP?", pct:52, vol:"$4M", url:"poland-defense-5pct-2026" },
+    { q:"Russian incursion into Poland in 2026?", pct:2, vol:"$5M", url:"russia-poland-incursion-2026" },
+    { q:"Poland deploys troops to Ukraine border?", pct:38, vol:"$4M", url:"poland-ukraine-border-2026" },
+  ],
+  "BRA": [
+    { q:"Brazil recession in 2026?", pct:28, vol:"$6M", url:"brazil-recession-2026" },
+    { q:"Lula reelection in 2026?", pct:44, vol:"$9M", url:"lula-reelection-2026" },
+    { q:"Brazil real hits 7+ per USD in 2026?", pct:42, vol:"$5M", url:"brazil-real-7-usd-2026" },
+  ],
+  "COL": [
+    { q:"Colombia peace deal with FARC collapses?", pct:38, vol:"$4M", url:"colombia-farc-collapse-2026" },
+    { q:"Petro impeached in 2026?", pct:22, vol:"$5M", url:"petro-impeach-2026" },
+    { q:"US Colombia drug war escalation in 2026?", pct:30, vol:"$3M", url:"us-colombia-drug-war-2026" },
+  ],
+  "IRQ": [
+    { q:"ISIS resurgence in Iraq in 2026?", pct:24, vol:"$4M", url:"isis-iraq-2026" },
+    { q:"US troops withdraw from Iraq in 2026?", pct:35, vol:"$6M", url:"us-withdraw-iraq-2026" },
+    { q:"Iraq-Iran tensions escalate in 2026?", pct:18, vol:"$3M", url:"iraq-iran-tensions-2026" },
+  ],
+  "COD": [
+    { q:"DR Congo M23 conflict escalates in 2026?", pct:68, vol:"$5M", url:"congo-m23-2026" },
+    { q:"Rwanda-Congo war in 2026?", pct:44, vol:"$7M", url:"rwanda-congo-war-2026" },
+    { q:"Goma falls to M23 rebels?", pct:52, vol:"$6M", url:"goma-m23-2026" },
+  ],
+  "NGA": [
+    { q:"Nigeria economic crisis deepens in 2026?", pct:48, vol:"$4M", url:"nigeria-economic-crisis-2026" },
+    { q:"Boko Haram activity increases in Nigeria?", pct:42, vol:"$3M", url:"boko-haram-2026" },
+    { q:"Nigeria debt default in 2026?", pct:6, vol:"$4M", url:"nigeria-default-2026" },
+  ],
+  "ZAF": [
+    { q:"South Africa expropriation law enacted?", pct:58, vol:"$5M", url:"sa-expropriation-2026" },
+    { q:"Ramaphosa survives coalition through 2026?", pct:72, vol:"$4M", url:"ramaphosa-coalition-2026" },
+    { q:"US-South Africa diplomatic crisis over land reform?", pct:45, vol:"$3M", url:"us-sa-diplomatic-2026" },
+  ],
+  "EGY": [
+    { q:"Egypt-IMF deal renewed in 2026?", pct:70, vol:"$6M", url:"egypt-imf-2026" },
+    { q:"Egyptian military action in Gaza?", pct:12, vol:"$5M", url:"egypt-gaza-military-2026" },
+    { q:"Egypt currency devaluation in 2026?", pct:38, vol:"$3M", url:"egypt-devalue-2026" },
+  ],
+  "AFG": [
+    { q:"Taliban recognized by any G20 nation in 2026?", pct:8, vol:"$3M", url:"taliban-recognition-2026" },
+    { q:"Afghan humanitarian crisis worsens in 2026?", pct:82, vol:"$4M", url:"afghan-crisis-2026" },
+    { q:"US reengages with Afghanistan in 2026?", pct:14, vol:"$3M", url:"us-afghanistan-2026" },
+  ],
+  "HTI": [
+    { q:"Haiti government stabilizes in 2026?", pct:16, vol:"$3M", url:"haiti-stability-2026" },
+    { q:"US/Caribbean military intervention in Haiti?", pct:32, vol:"$5M", url:"haiti-intervention-2026" },
+    { q:"Gang control of Port-au-Prince continues?", pct:74, vol:"$4M", url:"haiti-gangs-2026" },
+  ],
+  "SAU": [
+    { q:"Saudi Arabia normalizes with Israel in 2026?", pct:24, vol:"$16M", url:"saudi-israel-normalize-2026" },
+    { q:"OPEC+ increases oil production in 2026?", pct:48, vol:"$22M", url:"opec-production-2026" },
+    { q:"Saudi Arabia joins BRICS in 2026?", pct:18, vol:"$8M", url:"saudi-brics-2026" },
+  ],
+  "YEM": [
+    { q:"US airstrikes on Houthi targets continue in 2026?", pct:72, vol:"$14M", url:"us-houthi-airstrikes-2026" },
+    { q:"Red Sea shipping disruption continues in 2026?", pct:64, vol:"$11M", url:"houthi-red-sea-2026" },
+    { q:"Yemen ceasefire in 2026?", pct:15, vol:"$7M", url:"yemen-ceasefire-2026" },
+  ],
+  "SDN": [
+    { q:"Sudan civil war ends in 2026?", pct:14, vol:"$4M", url:"sudan-war-end-2026" },
+    { q:"Sudan famine declared in 2026?", pct:62, vol:"$3M", url:"sudan-famine-2026" },
+  ],
+  "LBN": [
+    { q:"Lebanon economic recovery begins in 2026?", pct:28, vol:"$3M", url:"lebanon-recovery-2026" },
+    { q:"Hezbollah rearmed by end of 2026?", pct:22, vol:"$4M", url:"hezbollah-rearm-2026" },
+    { q:"Lebanon-Israel conflict resumes in 2026?", pct:14, vol:"$5M", url:"lebanon-israel-conflict-2026" },
+  ],
+  "GEO": [
+    { q:"Georgia pro-EU protests succeed in 2026?", pct:18, vol:"$5M", url:"georgia-pro-eu-2026" },
+    { q:"Georgia joins EU by 2027?", pct:12, vol:"$4M", url:"georgia-eu-2027" },
+  ],
+  "AUS": [
+    { q:"Australia 2028 federal election — Labor wins?", pct:62, vol:"$3M", url:"australia-2028-election-labor" },
+    { q:"Australia to formally join AUKUS nuclear submarine program by 2027?", pct:74, vol:"$5M", url:"aukus-submarine-australia-2027" },
+    { q:"Australia-China relations: trade restrictions fully lifted by end 2026?", pct:38, vol:"$2M", url:"australia-china-trade-2026" },
+  ],
+};
+
+// ═══════════════════════════════════════════════════════════════════
+// RISK COLOR SCALE
+// ═══════════════════════════════════════════════════════════════════
+function scoreToColor(score) {
+  if (score == null) return "#111";
+  const stops = [[0,[168,197,160]],[30,[212,198,122]],[55,[212,185,110]],[70,[201,144,112]],[85,[192,112,112]],[100,[165,80,80]]];
+  let lower = stops[0], upper = stops[stops.length-1];
+  for (let i=0;i<stops.length-1;i++){if(score>=stops[i][0]&&score<=stops[i+1][0]){lower=stops[i];upper=stops[i+1];break;}}
+  const t=(score-lower[0])/(upper[0]-lower[0]||1);
+  const r=Math.round(lower[1][0]+t*(upper[1][0]-lower[1][0]));
+  const g=Math.round(lower[1][1]+t*(upper[1][1]-lower[1][1]));
+  const b=Math.round(lower[1][2]+t*(upper[1][2]-lower[1][2]));
+  return `rgb(${r},${g},${b})`;
+}
+
+const advisoryStyle = {
+  1:{ bg:"rgba(168,197,160,.2)",  color:"#4a7a4a", border:"rgba(168,197,160,.5)",  text:"LEVEL 1 — NORMAL PRECAUTIONS" },
+  2:{ bg:"rgba(212,198,122,.2)",  color:"#7a6e1a", border:"rgba(212,198,122,.5)",  text:"LEVEL 2 — EXERCISE CAUTION" },
+  3:{ bg:"rgba(201,144,112,.2)",  color:"#8a4a28", border:"rgba(201,144,112,.5)",  text:"LEVEL 3 — RECONSIDER TRAVEL" },
+  4:{ bg:"rgba(192,112,112,.2)",  color:"#8a2a2a", border:"rgba(192,112,112,.5)",  text:"LEVEL 4 — DO NOT TRAVEL" },
+};
+
+// Timestamp
+function tick(){ document.getElementById("ts").textContent=new Date().toUTCString().replace("GMT","UTC"); }
+tick(); setInterval(tick,1000);
+
+// ═══════════════════════════════════════════════════════════════════
+// D3 MAP
+// ═══════════════════════════════════════════════════════════════════
+const svg = d3.select("#map-svg");
+const g   = svg.append("g");
+const width  = ()=>window.innerWidth;
+const height = ()=>window.innerHeight-76;
+
+// Compute scale so the map fills the full available width/height
+function getScale(){ return Math.min(width(), height()*1.65) / (2 * Math.PI) * 2.2; }
+
+const projection = d3.geoNaturalEarth1().scale(getScale()).translate([width()/2,height()/2]);
+const path = d3.geoPath().projection(projection);
+
+g.append("path").datum(d3.geoGraticule()()).attr("class","graticule").attr("d",path);
+
+const zoom = d3.zoom().scaleExtent([0.8,14]).on("zoom",e=>g.attr("transform",e.transform));
+svg.call(zoom);
+
+document.getElementById("zoom-in").onclick  = ()=>svg.transition().duration(300).call(zoom.scaleBy,1.5);
+document.getElementById("zoom-out").onclick = ()=>svg.transition().duration(300).call(zoom.scaleBy,0.67);
+document.getElementById("zoom-reset").onclick = ()=>svg.transition().duration(500).call(zoom.transform,d3.zoomIdentity);
+
+// ISO numeric → ISO-3
+const NUM_TO_ISO3 = {
+  "004":"AFG","008":"ALB","012":"DZA","024":"AGO","031":"AZE","032":"ARG",
+  "036":"AUS","040":"AUT","050":"BGD","051":"ARM","056":"BEL","064":"BTN",
+  "068":"BOL","070":"BIH","076":"BRA","100":"BGR","104":"MMR","108":"BDI",
+  "112":"BLR","116":"KHM","120":"CMR","124":"CAN","140":"CAF","144":"LKA",
+  "148":"TCD","152":"CHL","156":"CHN","158":"TWN","170":"COL","178":"COG",
+  "180":"COD","188":"CRI","191":"HRV","192":"CUB","196":"CYP","203":"CZE",
+  "208":"DNK","214":"DOM","218":"ECU","222":"SLV","231":"ETH","233":"EST",
+  "246":"FIN","250":"FRA","268":"GEO","276":"DEU","288":"GHA","300":"GRC",
+  "320":"GTM","324":"GIN","332":"HTI","340":"HND","348":"HUN","352":"ISL",
+  "356":"IND","360":"IDN","364":"IRN","368":"IRQ","372":"IRL","376":"ISR",
+  "380":"ITA","384":"CIV","388":"JAM","392":"JPN","398":"KAZ","400":"JOR",
+  "404":"KEN","408":"PRK","410":"KOR","414":"KWT","417":"KGZ","418":"LAO",
+  "422":"LBN","428":"LVA","430":"LBR","434":"LBY","440":"LTU","442":"LUX",
+  "458":"MYS","466":"MLI","470":"MLT","484":"MEX","496":"MNG","498":"MDA",
+  "504":"MAR","508":"MOZ","512":"OMN","516":"NAM","524":"NPL","528":"NLD",
+  "554":"NZL","558":"NIC","562":"NER","566":"NGA","578":"NOR","586":"PAK",
+  "591":"PAN","598":"PNG","600":"PRY","604":"PER","608":"PHL","616":"POL",
+  "620":"PRT","634":"QAT","642":"ROU","643":"RUS","646":"RWA","682":"SAU",
+  "686":"SEN","688":"SRB","694":"SLE","703":"SVK","704":"VNM","705":"SVN",
+  "706":"SOM","710":"ZAF","716":"ZWE","724":"ESP","728":"SSD","729":"SDN",
+  "752":"SWE","756":"CHE","760":"SYR","762":"TJK","764":"THA","784":"ARE",
+  "788":"TUN","792":"TUR","795":"TKM","800":"UGA","804":"UKR","807":"MKD",
+  "818":"EGY","826":"GBR","834":"TZA","840":"USA","854":"BFA","858":"URY",
+  "860":"UZB","862":"VEN","887":"YEM","894":"ZMB"
+};
+
+fetch("https://cdn.jsdelivr.net/npm/world-atlas@2/countries-110m.json")
+  .then(r=>r.json())
+  .then(world=>{
+    const countries = topojson.feature(world, world.objects.countries);
+
+    g.append("path").datum({type:"Sphere"}).attr("class","sphere").attr("d",path);
+
+    g.selectAll(".country")
+      .data(countries.features)
+      .enter().append("path")
+      .attr("class",d=>{
+        const iso3=NUM_TO_ISO3[String(d.id)];
+        return COUNTRY_DATA[iso3]?"country":"country no-data";
+      })
+      .attr("d",path)
+      .attr("fill",d=>{
+        const iso3=NUM_TO_ISO3[String(d.id)];
+        const cd=COUNTRY_DATA[iso3];
+        if(!cd) return "#3a3a4a";
+        return scoreToColor(cd.score);
+      })
+      .attr("opacity",0.85)
+      .on("mousemove",function(event,d){
+        const iso3=NUM_TO_ISO3[String(d.id)];
+        const cd=COUNTRY_DATA[iso3];
+        if(!cd) return;
+        const adv=advisoryStyle[cd.risk];
+        document.getElementById("tt-name").textContent=cd.flag+" "+cd.name;
+        document.getElementById("tt-gov").textContent=cd.hog.name+" · "+cd.hog.title;
+        document.getElementById("tt-level").textContent=adv.text;
+        document.getElementById("tt-level").style.color=adv.color;
+        const tt=document.getElementById("tooltip");
+        tt.style.display="block";
+        tt.style.left=(event.clientX+14)+"px";
+        tt.style.top=(event.clientY-14)+"px";
+        tt.style.borderColor=adv.color;
+      })
+      .on("mouseleave",()=>document.getElementById("tooltip").style.display="none")
+      .on("click",function(event,d){
+        event.stopPropagation();
+        const iso3=NUM_TO_ISO3[String(d.id)];
+        const cd=COUNTRY_DATA[iso3];
+        if(!cd) return;
+        openPanel(iso3,cd);
+      });
+
+    // Borders — white outlines
+    g.append("path")
+      .datum(topojson.mesh(world,world.objects.countries,(a,b)=>a!==b))
+      .attr("fill","none")
+      .attr("stroke","rgba(255,255,255,0.18)")
+      .attr("stroke-width","0.5px")
+      .attr("d",path);
+  });
+
+svg.on("click",()=>closePanel());
+
+// ═══════════════════════════════════════════════════════════════════
+// PANEL
+// ═══════════════════════════════════════════════════════════════════
+function fmt(v,suffix,dec=1){ return v!=null?v.toFixed(dec)+suffix:"N/A"; }
+
+// ─── current open iso3 (for watch button) ──────────────────────
+let currentIso3 = null;
+
+function openPanel(iso3,cd){
+  currentIso3 = iso3;
+  const adv=advisoryStyle[cd.risk];
+  const events=POLYMARKET_EVENTS[iso3]||[];
+
+  document.getElementById("panel-flag").textContent=cd.flag;
+  document.getElementById("panel-name").textContent=cd.name;
+  document.getElementById("panel-region").textContent=cd.region+" · "+iso3;
+
+  // Head of Government
+  document.getElementById("gov-name-el").textContent=cd.hog.name;
+  document.getElementById("gov-role-el").textContent=cd.hog.title;
+
+  const fill=document.getElementById("panel-risk-fill");
+  fill.style.width="0%"; fill.style.background=scoreToColor(cd.score);
+  setTimeout(()=>fill.style.width=cd.score+"%",50);
+  document.getElementById("panel-risk-pct").textContent=cd.score+"/100";
+
+  const badgeEl=document.getElementById("panel-advisory");
+  badgeEl.textContent=adv.text;
+  badgeEl.style.background=adv.bg; badgeEl.style.color=adv.color; badgeEl.style.borderColor=adv.border;
+
+  // ── Watch button state ──
+  const watched = getWatchlist();
+  const btn = document.getElementById("panel-watch-btn");
+  const btnText = document.getElementById("wbtn-text");
+  if(watched.includes(iso3)){
+    btn.classList.add("watching");
+    btn.querySelector(".wbtn-star").textContent="★";
+    btnText.textContent="Watching";
+  } else {
+    btn.classList.remove("watching");
+    btn.querySelector(".wbtn-star").textContent="☆";
+    btnText.textContent="Watch country";
+  }
+
+  // ── Risk delta from localStorage ──
+  const prevScores = JSON.parse(localStorage.getItem("wm_scores")||"{}");
+  const prevScore = prevScores[iso3];
+  let deltaHtml = "";
+  if(prevScore != null && prevScore !== cd.score){
+    const diff = cd.score - prevScore;
+    const cls = diff > 0 ? "risk-delta-up" : "risk-delta-down";
+    const arrow = diff > 0 ? "↑" : "↓";
+    deltaHtml = `<span class="risk-delta-badge ${cls}">${arrow} ${Math.abs(diff)} since last visit</span>`;
+  }
+  // Store current score for next visit
+  prevScores[iso3] = cd.score;
+  localStorage.setItem("wm_scores", JSON.stringify(prevScores));
+
+  const body=document.getElementById("panel-body");
+  body.innerHTML="";
+
+  // ── POLYMARKET FIRST (most novel & actionable) ──────────────────
+  body.innerHTML+=`<div class="section-label" style="margin-top:0">Prediction Markets <span class="poly-badge">POLYMARKET LIVE</span></div>`;
+  if(events.length>0){
+    events.forEach(ev=>{
+      const pct=ev.pct;
+      const barColor=pct>=70?"#c07070":pct>=45?"#c99070":pct>=25?"#d4c67a":"#a8c5a0";
+      body.innerHTML+=`
+        <div class="pm-card">
+          <div class="pm-question">${ev.q}</div>
+          <div class="pm-bottom">
+            <div class="pm-odds-bar"><div class="pm-odds-fill" style="width:${pct}%;background:${barColor}"></div></div>
+            <div class="pm-pct" style="color:${barColor}">${pct}%</div>
+          </div>
+          <div class="pm-vol">Vol: ${ev.vol}&nbsp;&nbsp;·&nbsp;&nbsp;<a class="pm-link" href="https://polymarket.com/event/${ev.url}" target="_blank">View on Polymarket ↗</a></div>
+        </div>
+      `;
+    });
+  } else {
+    body.innerHTML+=`<div class="no-events">No active Polymarket events<br>tracked for this country</div>`;
+  }
+
+  // ── Economic Indicators (with inline source superscripts) ──────
+  const cpiDir = cd.cpi>5?"up":cd.cpi<2?"down":"neutral";
+  const unempDir = cd.unemployment>10?"up":cd.unemployment<5?"down":"neutral";
+  const growthDir = cd.gdpGrowth>3?"down":cd.gdpGrowth<0?"up":"neutral";
+  const imfUrl = `https://www.imf.org/en/Publications/WEO/weo-database/2025/October/weo-report`;
+
+  body.innerHTML+=`<div class="section-label">Economic Indicators <a href="${imfUrl}" target="_blank" class="src-sup" title="IMF World Economic Outlook Oct 2025">IMF WEO ↗</a></div>`;
+  body.innerHTML+=`
+    <div class="data-grid-3">
+      <div class="data-cell">
+        <div class="dc-label">GDP <a href="${imfUrl}" target="_blank" class="src-sup">↗</a></div>
+        <div class="dc-value" style="font-size:14px">${cd.gdp!=null?"$"+cd.gdp.toFixed(cd.gdp<1?2:1)+"T":"N/A"}</div>
+        <div class="dc-change ${growthDir}">${cd.gdpGrowth!=null?(cd.gdpGrowth>=0?"▲ +":"▼ ")+cd.gdpGrowth+"% YoY":"—"}</div>
+      </div>
+      <div class="data-cell">
+        <div class="dc-label">Inflation (CPI) <a href="${imfUrl}" target="_blank" class="src-sup">↗</a></div>
+        <div class="dc-value" style="font-size:14px">${fmt(cd.cpi,"%")}</div>
+        <div class="dc-change ${cpiDir}">${cd.cpi!=null?(cd.cpi>5?"↑ High":cd.cpi<2?"↓ Low":"→ Stable"):"—"}</div>
+      </div>
+      <div class="data-cell">
+        <div class="dc-label">Unemployment <a href="${imfUrl}" target="_blank" class="src-sup">↗</a></div>
+        <div class="dc-value" style="font-size:14px">${fmt(cd.unemployment,"%")}</div>
+        <div class="dc-change ${unempDir}">${cd.unemployment!=null?(cd.unemployment>12?"↑ High":cd.unemployment<4?"↓ Low":"→ Moderate"):"—"}</div>
+      </div>
+    </div>
+  `;
+  // Risk delta note (below econ indicators)
+  if(deltaHtml){
+    body.innerHTML+=`<div style="margin-bottom:10px">${deltaHtml}<span class="risk-delta-note">Risk score changed since your last visit</span></div>`;
+  }
+
+  // ── Sovereign Bond Data ──
+  const wgbUrl = "https://www.worldgovernmentbonds.com";
+  if(cd.yield!=null){
+    const chgClass=cd.change>0?"up":cd.change<0?"down":"neutral";
+    const chgSign=cd.change>0?"▲ +":cd.change<0?"▼ ":"";
+    body.innerHTML+=`
+      <div class="section-label">Sovereign Bond <a href="${wgbUrl}" target="_blank" class="src-sup" title="World Government Bonds">WGB ↗</a></div>
+      <div class="data-grid">
+        <div class="data-cell">
+          <div class="dc-label">10Y Yield</div>
+          <div class="dc-value">${cd.yield}%</div>
+          <div class="dc-change ${chgClass}">${chgSign}${Math.abs(cd.change).toFixed(2)}% 1W</div>
+        </div>
+        <div class="data-cell">
+          <div class="dc-label">Bond Price</div>
+          <div class="dc-value">${cd.price.toFixed(1)}</div>
+          <div class="dc-change neutral">Par = 100</div>
+        </div>
+        <div class="data-cell">
+          <div class="dc-label">Spread vs UST</div>
+          <div class="dc-value" style="font-size:14px">${cd.spread>=0?"+":""}${cd.spread}bp</div>
+          <div class="dc-change neutral">Basis pts</div>
+        </div>
+        <div class="data-cell">
+          <div class="dc-label">Travel Risk</div>
+          <div class="dc-value" style="color:${scoreToColor(cd.score)}">${cd.score}</div>
+          <div class="dc-change neutral">/ 100</div>
+        </div>
+      </div>
+    `;
+  } else {
+    body.innerHTML+=`
+      <div class="section-label">Sovereign Bond <a href="${wgbUrl}" target="_blank" class="src-sup">WGB ↗</a></div>
+      <div class="data-grid">
+        <div class="data-cell" style="grid-column:1/-1">
+          <div class="dc-label">Status</div>
+          <div class="dc-value" style="font-size:12px;color:var(--text-muted)">No active sovereign bond data</div>
+          <div class="dc-change neutral">Sanctioned / Distressed market</div>
+        </div>
+      </div>
+    `;
+  }
+
+  // ── Trading Partners ──
+  const comtradeUrl = "https://comtradeplus.un.org";
+  if(cd.tp && cd.tp.length>0){
+    body.innerHTML+=`<div class="section-label">Top Trade Partners <a href="${comtradeUrl}" target="_blank" class="src-sup" title="UN Comtrade 2024">UN ↗</a></div>`;
+    body.innerHTML+=`<div class="tp-list">` +
+      cd.tp.map((p,i)=>`
+        <div class="tp-row">
+          <div class="tp-rank">${i+1}</div>
+          <div class="tp-bar-wrap">
+            <div class="tp-name">${p}</div>
+            <div class="tp-bar"><div class="tp-fill" style="width:${100-(i*28)}%;opacity:${1-i*0.22}"></div></div>
+          </div>
+        </div>`).join('') + `</div>`;
+  }
+
+  // ── Geopolitical Alignment (Ideal Point Distance) ──
+  const bsvUrl = "https://doi.org/10.1177/0022002715595700";
+  if(cd.ip != null){
+    const others = Object.entries(COUNTRY_DATA)
+      .filter(([k,v])=> k!==iso3 && v.ip!=null)
+      .map(([k,v])=>({ iso3:k, name:v.name, flag:v.flag, region:v.region, ip:v.ip, dist:Math.abs(cd.ip - v.ip) }))
+      .sort((a,b)=>a.dist-b.dist)
+      .slice(0,3);
+    const axisPos = ((cd.ip + 2) / 4 * 100).toFixed(1);
+    const ipLabel = cd.ip > 1.2 ? "Western Liberal Bloc" :
+                    cd.ip > 0.3 ? "Broadly Western-leaning" :
+                    cd.ip > -0.3 ? "Non-Aligned / Swing" :
+                    cd.ip > -1.0 ? "Broadly Counter-hegemonic" : "Counter-hegemonic Bloc";
+    const markerColor = cd.ip > 0.5 ? "#4a7a4a" : cd.ip > -0.5 ? "#7a6e1a" : "#8a2a2a";
+
+    body.innerHTML+=`<div class="section-label">Western Geopolitical Alignment <a href="${bsvUrl}" target="_blank" class="src-sup" title="Bailey, Strezhnev & Voeten (2017) UNGA Ideal Points">BSV ↗</a></div>`;
+    body.innerHTML+=`
+      <div class="ipd-self">
+        <div>
+          <div class="ipd-self-label">Ideal Point Score</div>
+          <div class="ipd-self-val" style="color:${markerColor}">${cd.ip > 0 ? "+" : ""}${cd.ip.toFixed(2)}</div>
+          <div class="ipd-self-desc">${ipLabel}</div>
+        </div>
+        <div style="flex:1;padding-left:12px">
+          <div style="font-family:var(--mono);font-size:7px;color:var(--text-muted);letter-spacing:0.5px;margin-bottom:4px">spectrum: counter-hegemonic ← → western liberal order</div>
+          <div class="ipd-axis">
+            <div class="ipd-axis-track"></div>
+            <div class="ipd-axis-marker" id="ipd-marker" style="left:${axisPos}%;background:${markerColor}"></div>
+          </div>
+          <div class="ipd-axis-labels"><span>Iran·NK</span><span>Non-aligned</span><span>US·EU</span></div>
+        </div>
+      </div>`;
+    body.innerHTML+=`<div style="font-family:var(--mono);font-size:8px;color:var(--text-muted);letter-spacing:1px;text-transform:uppercase;margin-bottom:7px">Closest Geopolitical Peers</div>`;
+    body.innerHTML+=`<div class="ipd-list">` +
+      others.map(o=>`
+        <div class="ipd-row">
+          <div class="ipd-flag">${o.flag}</div>
+          <div class="ipd-country">
+            <div class="ipd-country-name">${o.name}</div>
+            <div class="ipd-country-region">${o.region}  ·  IP ${o.ip > 0 ? "+" : ""}${o.ip.toFixed(2)}</div>
+          </div>
+          <div>
+            <div class="ipd-dist">${o.dist.toFixed(2)}</div>
+            <div class="ipd-dist-label">IPD</div>
+          </div>
+        </div>`).join('') + `</div>`;
+  }
+
+  body.innerHTML+=`<div style="font-family:var(--mono);font-size:8px;color:var(--text-dim);text-align:center;margin-top:18px;letter-spacing:1px">DATA: US STATE DEPT TRAVEL ADVISORY · POLYMARKET · IMF WEO OCT 2025 · UN COMTRADE 2024 · BSV UNGA IDEAL POINTS 2023<br>FOR INFORMATIONAL PURPOSES ONLY — NOT FINANCIAL OR SECURITY ADVICE</div>`;
+
+  document.getElementById("panel").classList.add("open");
+}
+
+function closePanel(){document.getElementById("panel").classList.remove("open");}
+document.getElementById("panel-close").onclick=e=>{e.stopPropagation();closePanel();};
+
+setTimeout(()=>{
+  const hint=document.getElementById("hint");
+  hint.style.opacity="0";
+  setTimeout(()=>hint.remove(),3000);
+},4000);
+
+
+function toggleSources(){
+  document.getElementById("sources-tile").classList.toggle("open");
+}
+
+// ═══════════════════════════════════════════════════════════════════
+// WATCHLIST (Zeigarnik mechanic)
+// ═══════════════════════════════════════════════════════════════════
+function getWatchlist(){ return JSON.parse(localStorage.getItem("wm_watchlist")||"[]"); }
+function saveWatchlist(list){ localStorage.setItem("wm_watchlist", JSON.stringify(list)); }
+
+function toggleWatch(iso3){
+  if(!iso3) return;
+  let list = getWatchlist();
+  const btn = document.getElementById("panel-watch-btn");
+  if(list.includes(iso3)){
+    list = list.filter(x=>x!==iso3);
+    btn.classList.remove("watching");
+    btn.querySelector(".wbtn-star").textContent="☆";
+    document.getElementById("wbtn-text").textContent="Watch country";
+  } else {
+    list.push(iso3);
+    btn.classList.add("watching");
+    btn.querySelector(".wbtn-star").textContent="★";
+    document.getElementById("wbtn-text").textContent="Watching";
+  }
+  saveWatchlist(list);
+  renderWatchlist();
+}
+
+function renderWatchlist(){
+  const list = getWatchlist();
+  const counter = document.getElementById("watchlist-counter");
+  const countEl = document.getElementById("wc-count");
+  const itemsEl = document.getElementById("wc-items");
+  countEl.textContent = list.length;
+  if(list.length === 0){ counter.style.display="none"; return; }
+  counter.style.display="flex";
+  itemsEl.innerHTML = list.map(iso3=>{
+    const cd = COUNTRY_DATA[iso3];
+    if(!cd) return '';
+    return `<span class="wc-flag-chip" title="${cd.name}" onclick="event.stopPropagation();openPanel('${iso3}',COUNTRY_DATA['${iso3}'])">${cd.flag}</span>`;
+  }).join('');
+}
+
+function toggleWatchlistPanel(){
+  // clicking the watchlist counter toggles expansion (future: could show a list)
+  // for now just a visual affordance
+  renderWatchlist();
+}
+
+// ═══════════════════════════════════════════════════════════════════
+// DEFAULT OPEN: open USA panel on load (highest Polymarket volume)
+// ═══════════════════════════════════════════════════════════════════
+window.addEventListener("load", ()=>{
+  renderWatchlist();
+  // Small delay so the map renders first, then slide in the panel
+  setTimeout(()=>{
+    openPanel("USA", COUNTRY_DATA["USA"]);
+  }, 800);
+});
+
+window.addEventListener("resize",()=>{
+  projection.scale(getScale()).translate([width()/2,height()/2]);
+});
+
+// ═══════════════════════════════════════════════════════════════════
+// TICKER RIBBON
+// ═══════════════════════════════════════════════════════════════════
+(function initTicker(){
+
+  // ── 1. Collect & sort Polymarket events by numeric volume ───────
+  function parseVol(v){ // "$155M" → 155e6, "$3M" → 3e6, "$850K" → 850e3
+    if(!v) return 0;
+    const n = parseFloat(v.replace(/[$,]/g,''));
+    if(v.includes('M')) return n*1e6;
+    if(v.includes('K')) return n*1e3;
+    return n;
+  }
+
+  const allEvents = [];
+  Object.entries(POLYMARKET_EVENTS).forEach(([iso3, evts])=>{
+    const country = COUNTRY_DATA[iso3];
+    const flag = country ? country.flag : '';
+    evts.forEach(ev=>{
+      allEvents.push({ ...ev, iso3, flag, volNum: parseVol(ev.vol) });
+    });
+  });
+  allEvents.sort((a,b)=>b.volNum - a.volNum);
+  const topPoly = allEvents.slice(0, 30);
+
+  // Colour for probability
+  function pctColor(p){
+    if(p>=70) return '#c07070';
+    if(p>=45) return '#c99070';
+    if(p>=25) return '#d4c67a';
+    return '#a8c5a0';
+  }
+
+  // ── 2. Build ticker items ───────────────────────────────────────
+  function buildTrack(newsItems){
+    const track = document.getElementById('ticker-track');
+    if(!track) return;
+    track.innerHTML = '';
+
+    // Interleave: poly[0], news[0], poly[1], news[1], ...
+    const maxLen = Math.max(topPoly.length, newsItems.length);
+    const items = [];
+    for(let i=0; i<maxLen; i++){
+      if(i < topPoly.length) items.push({ type:'poly', data: topPoly[i] });
+      if(i < newsItems.length) items.push({ type:'news', data: newsItems[i] });
+    }
+
+    // Build HTML twice for seamless loop
+    const makeItems = () => items.map(item => {
+      if(item.type === 'poly'){
+        const ev = item.data;
+        const col = pctColor(ev.pct);
+        return `<span class="tick-item">
+          <span class="tick-poly">
+            <span class="tick-poly-tag">MARKETS</span>
+            <span style="font-size:14px;line-height:1">${ev.flag}</span>
+            <span class="tick-poly-q">${ev.q}</span>
+            <span class="tick-poly-pct" style="color:${col}">${ev.pct}%</span>
+            <span class="tick-poly-vol">${ev.vol}</span>
+          </span>
+          <span class="tick-sep"></span>
+        </span>`;
+      } else {
+        const n = item.data;
+        return `<span class="tick-item">
+          <span class="tick-news">
+            <span class="tick-news-tag">BREAKING</span>
+            <span class="tick-news-headline">${n.title}</span>
+            <span class="tick-news-src">— ${n.source}</span>
+          </span>
+          <span class="tick-sep"></span>
+        </span>`;
+      }
+    }).join('');
+
+    const innerHTML = makeItems() + makeItems(); // doubled for infinite loop
+    track.innerHTML = innerHTML;
+
+    // Measure total width of first half and set animation duration proportionally
+    requestAnimationFrame(()=>{
+      const fullW = track.scrollWidth;
+      const halfW = fullW / 2;
+      const speed = 1120; // px/sec
+      const dur = Math.round(halfW / speed);
+      track.style.animationDuration = dur + 's';
+    });
+  }
+
+  // ── 3. Fetch BBC World RSS via allorigins proxy ─────────────────
+  const RSS_URL = 'https://feeds.bbci.co.uk/news/world/rss.xml';
+  const PROXY   = 'https://api.allorigins.win/get?url=' + encodeURIComponent(RSS_URL);
+
+  function fetchNews(){
+    fetch(PROXY)
+      .then(r => r.json())
+      .then(data => {
+        const parser = new DOMParser();
+        const xml = parser.parseFromString(data.contents, 'text/xml');
+        const items = Array.from(xml.querySelectorAll('item')).slice(0, 25);
+        const news = items.map(el => ({
+          title: el.querySelector('title')?.textContent?.trim() || '',
+          link:  el.querySelector('link')?.textContent?.trim() || '',
+          source: 'BBC World'
+        })).filter(n => n.title);
+        buildTrack(news);
+      })
+      .catch(err => {
+        // Fallback to curated headlines if RSS fails
+        console.warn('BBC RSS fetch failed, using fallback headlines', err);
+        buildTrack(FALLBACK_NEWS);
+      });
+  }
+
+  // ── 4. Fallback hardcoded headlines ────────────────────────────
+  const FALLBACK_NEWS = [
+    { title:"Ukraine front lines stabilise as winter offensive stalls", source:"WorldMess" },
+    { title:"US-China trade talks resume in Geneva amid tariff standoff", source:"WorldMess" },
+    { title:"IAEA inspectors denied access to Iranian enrichment sites", source:"WorldMess" },
+    { title:"Saudi Arabia announces $1tn Vision 2030 infrastructure wave", source:"WorldMess" },
+    { title:"North Korea conducts short-range ballistic missile test", source:"WorldMess" },
+    { title:"EU emergency summit on AI export controls to China", source:"WorldMess" },
+    { title:"Venezuela opposition leader placed under house arrest", source:"WorldMess" },
+    { title:"Taiwan Strait: PLA naval exercises extend for fifth day", source:"WorldMess" },
+    { title:"IMF downgrades global growth forecast to 2.6% for 2026", source:"WorldMess" },
+    { title:"Gaza reconstruction conference opens in Brussels", source:"WorldMess" },
+    { title:"India successfully tests hypersonic cruise missile", source:"WorldMess" },
+    { title:"Niger junta expels last French military advisors", source:"WorldMess" },
+    { title:"Pacific Islands Forum communiqué warns of Chinese militarisation", source:"WorldMess" },
+    { title:"US Fed signals two rate cuts possible in second half of 2026", source:"WorldMess" },
+    { title:"Sudan conflict: UN warns of world's worst humanitarian crisis", source:"WorldMess" },
+  ];
+
+  // kick off
+  fetchNews();
+  // refresh news every 15 minutes
+  setInterval(fetchNews, 15 * 60 * 1000);
+
+})();
+
+</script>
+
+<div id="ticker-bar">
+  <div id="ticker-label">
+    <div class="tl-top">WorldMess</div>
+    <div class="tl-bot">Live Feed</div>
+    <div id="ticker-live-dot"></div>
+  </div>
+  <div id="ticker-viewport">
+    <div id="ticker-track"><!-- populated by JS --></div>
+  </div>
+</div>
+
+<div id="attr-footer">
+  <span>© 2026 <strong style="color:var(--text-muted)">Clancy O'Donnell</strong> &nbsp;·&nbsp; WorldMess v2.2 &nbsp;·&nbsp; <a href="https://github.com/clancyodonnell/worldmess" target="_blank">github.com/clancyodonnell/worldmess</a></span>
+  <span><span class="attr-mit">MIT License</span> &nbsp;·&nbsp; Data: US State Dept · Polymarket · IMF WEO Oct 2025 · UN Comtrade · BSV UNGA 2023</span>
+</div>
+
+</body>
+</html>
